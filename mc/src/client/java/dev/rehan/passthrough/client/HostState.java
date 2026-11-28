@@ -30,6 +30,8 @@ public final class HostState {
 	public static volatile boolean handHidden = true;
 	/** {"t":"crosshair","hidden":bool}: hide Minecraft's crosshair (third-person building aims from the body, not the screen centre). */
 	public static volatile boolean crosshairHidden = false;
+	/** {"t":"outline","hidden":bool}: hide the vanilla block outline everywhere except build mode. */
+	public static volatile boolean outlineHidden = true;
 	private static volatile Pose latest;
 	/** The pose this frame renders with, taken once per frame so every hook agrees. Render thread only. */
 	private static Pose frame;

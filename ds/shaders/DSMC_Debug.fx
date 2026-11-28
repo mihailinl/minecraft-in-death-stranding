@@ -36,6 +36,14 @@ float scene_view_z(float2 uv)
 	return n * f / (d * (f - n) + n);
 }
 
+// How far behind the scene's own depth a line may be before it counts as hidden. The cubes sit exactly on the
+// surface they belong to, so with a fixed bias the comparison was a coin toss per pixel — the cube looked like it
+// sank into the road or floated over it depending on the sample. Scale with distance and let ties count as visible.
+float depth_bias(float z)
+{
+	return max(0.10, z * 0.006);
+}
+
 // distance in pixels from p to segment a-b
 float seg_dist(float2 p, float2 a, float2 b)
 {
@@ -58,7 +66,7 @@ void draw_pin(float2 px, float4 base, float4 top, float3 colour, inout float3 c)
 	float2 ab = b - a;
 	float t = saturate(dot(px - a, ab) / max(dot(ab, ab), 1e-6));
 	float pin_z = lerp(base.z, top.z, t);
-	bool hidden = scene_view_z(uv) < pin_z - 0.25;
+	bool hidden = scene_view_z(uv) < pin_z - depth_bias(pin_z);
 	if (hidden && frac((px.x + px.y) / 12.0) < 0.5)
 		return;
 	c = lerp(c, colour, hidden ? 0.55 : 1.0);
@@ -74,7 +82,7 @@ void draw_edge(float2 px, float4 a4, float4 b4, float3 colour, inout float3 c)
 	if (dist > 6.0)
 		return;
 	float edge_z = lerp(a4.z, b4.z, t);
-	bool hidden = scene_view_z(px / BUFFER_SCREEN_SIZE) < edge_z - 0.08;
+	bool hidden = scene_view_z(px / BUFFER_SCREEN_SIZE) < edge_z - depth_bias(edge_z);
 	if (hidden && frac((px.x + px.y) / 10.0) < 0.5)
 		return;
 	float core = 1.0 - smoothstep(1.0, 2.2, dist);

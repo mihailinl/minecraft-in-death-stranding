@@ -126,8 +126,9 @@ public class PassthroughClient implements ClientModInitializer {
 		options.damageTiltStrength().set(0.0);
 		options.menuBackgroundBlurriness().set(0);
 		options.enableVsync().set(false);
-		// the host shows ~60-120 fps: rendering faster only competes with it for the GPU
-		options.framerateLimit().set(120);
+		// must exceed the host's frame rate or some host frames have no new Minecraft frame and the
+		// blocks visibly step behind the game; the property allows an explicit override
+		options.framerateLimit().set(Integer.getInteger("passthrough.maxFps", 120));
 		options.save();
 	}
 
