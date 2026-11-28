@@ -9,7 +9,10 @@ texture MCWorldTex : MCWORLD;
 texture MCDepthTex : MCDEPTH;
 texture MCOverlayTex : MCOVERLAY;
 sampler sWorld { Texture = MCWorldTex; AddressU = CLAMP; AddressV = CLAMP; };
-sampler sDepth { Texture = MCDepthTex; MinFilter = POINT; MagFilter = POINT; AddressU = CLAMP; AddressV = CLAMP; };
+// Filtered, not point-sampled: Minecraft's silhouette moves sub-pixel as its own camera turns, and a nearest
+// depth read makes whole pixels flip between block and background, so distant block edges crawl.
+sampler sDepth { Texture = MCDepthTex; MinFilter = LINEAR; MagFilter = LINEAR; AddressU = CLAMP; AddressV = CLAMP; };
+sampler sDepthPoint { Texture = MCDepthTex; MinFilter = POINT; MagFilter = POINT; AddressU = CLAMP; AddressV = CLAMP; };
 sampler sOverlay { Texture = MCOverlayTex; AddressU = CLAMP; AddressV = CLAMP; };
 // DS's own UI target (found by the add-on every frame): laid over what we composite, where we cover DS's picture
 texture DsUiTex : DSUI;
@@ -49,6 +52,8 @@ uniform float HazeDistance < ui_type = "drag"; ui_min = 10.0; ui_max = 1000.0; u
 uniform float HazeStrength < ui_type = "drag"; ui_min = 0.0; ui_max = 1.0; ui_step = 0.01; ui_label = "Haze strength"; > = 0.85;
 uniform float EdgeSoftness < ui_type = "drag"; ui_min = 0.0; ui_max = 1.0; ui_step = 0.01; ui_label = "Soften Minecraft's edges";
 	ui_tooltip = "Anti-alias where Minecraft meets GTA (GTA's own anti-aliasing ran before Minecraft was added)."; > = 1.0;
+uniform float EdgeDepthSoft < ui_type = "drag"; ui_min = 0.0; ui_max = 1.0; ui_step = 0.01; ui_label = "Edge depth feather";
+	ui_tooltip = "Fade Minecraft's coverage over a depth range that grows with distance instead of a hard in/out test: stops distant block edges flickering (0: hard test)."; > = 0.5;
 uniform float ContactShadow < ui_type = "drag"; ui_min = 0.0; ui_max = 1.0; ui_step = 0.01; ui_label = "Contact shadows";
 	ui_tooltip = "Darken GTA's surfaces right next to Minecraft's (under mobs' feet, around blocks)."; > = 0.5;
 uniform float ContactRadius < ui_type = "drag"; ui_min = 0.1; ui_max = 3.0; ui_step = 0.05; ui_label = "Contact shadow size (m)"; > = 0.7;
@@ -124,6 +129,31 @@ float mc_linear(float d)
 	return n * f / (n + d * (f - n));
 }
 
+// Reconstruct a filtered surface depth without treating empty texels (reversed depth 0) as geometry.
+// Hardware bilinear filtering alone blends the silhouette toward infinity; reprojection can stretch
+// that one-pixel depth ramp into a broad translucent sheet when the cameras are separated.
+float mc_surface_depth(float2 uv)
+{
+	const float2 size = float2(tex2Dsize(sDepthPoint, 0));
+	const float2 pixel = uv * size - 0.5;
+	const float2 f = frac(pixel);
+	const float2 base = (floor(pixel) + 0.5) / size;
+	const float2 texel = 1.0 / size;
+	const float4 d = float4(
+		tex2Dlod(sDepthPoint, float4(base, 0, 0)).r,
+		tex2Dlod(sDepthPoint, float4(base + float2(texel.x, 0), 0, 0)).r,
+		tex2Dlod(sDepthPoint, float4(base + float2(0, texel.y), 0, 0)).r,
+		tex2Dlod(sDepthPoint, float4(base + texel, 0, 0)).r);
+	const float4 weights = float4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y),
+		(1.0 - f.x) * f.y, f.x * f.y);
+	const float4 valid = float4(d.x > 0.0 ? 1.0 : 0.0, d.y > 0.0 ? 1.0 : 0.0,
+		d.z > 0.0 ? 1.0 : 0.0, d.w > 0.0 ? 1.0 : 0.0);
+	const float support = dot(weights, valid);
+	if (support <= 1e-6)
+		return 1e9;
+	return mc_linear(dot(weights, d) / support);
+}
+
 float host_linear(float d)
 {
 	const float n = HostPlanes.x, f = HostPlanes.y;
@@ -157,17 +187,41 @@ void PS_Composite(float4 pos : SV_Position, float2 uv : TEXCOORD, out float4 out
 	// how far behind GTA's surface Minecraft may still show: more where that surface is seen at a grazing angle
 	const float allow = min(DepthBias + SlopeBias * abs(ddy(zh)), max(MaxBias, DepthBias));
 	float zm = 1e9;
-	if (Reproject)
+	// Only skip a numerically identical pose. A fixed translation threshold is not pixel-safe near the camera.
+	const float warpDev = abs(WarpRow0.x - 1.0) + abs(WarpRow1.y - 1.0) + abs(WarpRow2.z - 1.0)
+		+ abs(WarpRow0.y) + abs(WarpRow0.z) + abs(WarpRow1.x) + abs(WarpRow1.z) + abs(WarpRow2.x) + abs(WarpRow2.y)
+		+ length(WarpT) * 0.33;
+	const bool needWarp = Reproject && warpDev > 1e-6;
+	if (needWarp)
 	{
 		// March this GTA pixel's ray (in GTA's current camera) from near to far, moving each point into the
 		// camera Minecraft rendered with (rotation + how far the camera moved since). The first point that is
 		// behind Minecraft's surface there is where Minecraft is seen: refine it and sample. Thin, close things
 		// (Steve in third person) are found even when the camera has swung sideways.
 		const float3 ray = float3((uv.x * 2.0 - 1.0) * WarpTan.x * BUFFER_WIDTH * BUFFER_RCP_HEIGHT, (1.0 - uv.y * 2.0) * WarpTan.x, -1.0);
+		const float3 mcRay = float3(dot(WarpRow0, ray), dot(WarpRow1, ray), dot(WarpRow2, ray));
 		const float2 mcScale = float2(WarpTan.y * WarpTan.z, WarpTan.y);
 		const float zNear = 0.2, zFar = max(min(zh + allow, 400.0), 0.5);
 		float2 ndc = 0.0;
 		inside = false;
+		// With no translation a ray projects to ONE Minecraft pixel, independent
+		// of depth. Solve it directly instead of marching the same texel 24 times.
+		// Exact zero only: even tiny translations can move nearby silhouettes.
+		[branch] if (all(WarpT == 0.0))
+		{
+			if (mcRay.z < -1e-3)
+			{
+				ndc = mcRay.xy / -mcRay.z / mcScale;
+				if (all(abs(ndc) <= 1.0))
+				{
+					muv = ndc * 0.5 + 0.5;
+					zm = mc_surface_depth(muv) / -mcRay.z;
+					inside = zm >= zNear && zm <= zFar;
+				}
+			}
+		}
+		else
+		{
 		[loop] for (int i = 0; i < 24; ++i)
 		{
 			const float z = zNear * pow(zFar / zNear, i / 23.0);
@@ -178,36 +232,66 @@ void PS_Composite(float4 pos : SV_Position, float2 uv : TEXCOORD, out float4 out
 			const float2 n = pm.xy / -pm.z / mcScale;
 			if (any(abs(n) > 1.0))
 				continue;
-			const float zmv = mc_linear(tex2Dlod(sDepth, float4(n * 0.5 + 0.5, 0, 0)).r);
-			if (zmv > -pm.z + 0.03)
+			const float zmv = mc_surface_depth(n * 0.5 + 0.5);
+			if (zmv > -pm.z)
 				continue; // still in front of whatever Minecraft drew there
-			// crossed Minecraft's surface: settle on it (fixed-point on the surface point's GTA depth)
-			float zg = z;
-			ndc = n;
-			[loop] for (int k = 0; k < 3; ++k)
+			// Bracket the crossing instead of jumping to successive sampled depths. Fixed-point
+			// jumps need not converge on oblique faces and can tear valid surfaces into holes.
+			float lo = i > 0 ? zNear * pow(zFar / zNear, (i - 1) / 23.0) : zNear;
+			float hi = z;
+			[loop] for (int k = 0; k < 10; ++k)
 			{
-				const float3 pk = ray * zg;
+				const float mid = (lo + hi) * 0.5;
+				const float3 pk = ray * mid;
 				const float3 mk = float3(dot(WarpRow0, pk), dot(WarpRow1, pk), dot(WarpRow2, pk)) + WarpT;
 				if (mk.z > -1e-3)
-					break;
+				{
+					lo = mid;
+					continue;
+				}
 				const float2 nk = mk.xy / -mk.z / mcScale;
 				if (any(abs(nk) > 1.0))
-					break;
-				const float zk = mc_linear(tex2Dlod(sDepth, float4(nk * 0.5 + 0.5, 0, 0)).r);
-				if (zk > 1e8)
-					break;
-				ndc = nk;
-				const float3 q = float3(nk * mcScale, -1.0) * zk - WarpT;
-				zg = -(q.x * WarpRow0.z + q.y * WarpRow1.z + q.z * WarpRow2.z);
+				{
+					lo = mid;
+					continue;
+				}
+				const float zk = mc_surface_depth(nk * 0.5 + 0.5);
+				if (zk > -mk.z)
+					lo = mid;
+				else
+					hi = mid;
 			}
+			const float3 hit = ray * hi;
+			const float3 hitMc = float3(dot(WarpRow0, hit), dot(WarpRow1, hit), dot(WarpRow2, hit)) + WarpT;
+			ndc = hitMc.xy / -hitMc.z / mcScale;
+			// A silhouette discontinuity can resemble a crossing without a real surface intersection.
+			// Validate the actual sampled surface, not just the last depth estimate: it must project
+			// back onto this output pixel. Otherwise an old edge can be copied to an unrelated pixel.
+			const float surfaceDepth = mc_surface_depth(ndc * 0.5 + 0.5);
+			if (surfaceDepth > 1e8)
+				continue;
+			const float3 surfaceMc = float3(ndc * mcScale, -1.0) * surfaceDepth - WarpT;
+			const float3 surfaceHost = float3(
+				surfaceMc.x * WarpRow0.x + surfaceMc.y * WarpRow1.x + surfaceMc.z * WarpRow2.x,
+				surfaceMc.x * WarpRow0.y + surfaceMc.y * WarpRow1.y + surfaceMc.z * WarpRow2.y,
+				surfaceMc.x * WarpRow0.z + surfaceMc.y * WarpRow1.z + surfaceMc.z * WarpRow2.z);
+			if (surfaceHost.z >= -1e-3)
+				continue;
+			const float2 projected = surfaceHost.xy / -surfaceHost.z
+				/ float2(WarpTan.x * BUFFER_WIDTH * BUFFER_RCP_HEIGHT, WarpTan.x);
+			const float2 errorPixels = abs(projected - float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0))
+				* float2(BUFFER_WIDTH, BUFFER_HEIGHT) * 0.5;
+			if (any(errorPixels > 0.75))
+				continue;
 			muv = ndc * 0.5 + 0.5;
-			zm = zg;
+			zm = -surfaceHost.z;
 			inside = true;
 			break;
 		}
+		}
 	}
 	const float4 world = inside ? tex2D(sWorld, muv) : 0.0;
-	if (!Reproject)
+	if (!needWarp)
 		zm = mc_linear(tex2D(sDepth, muv).r);
 
 	outInfo = float4(0.0, 0.0, zh, 0.0);
@@ -227,7 +311,10 @@ void PS_Composite(float4 pos : SV_Position, float2 uv : TEXCOORD, out float4 out
 		return;
 	}
 
-	const float visible = zm < zh + allow ? 1.0 : 0.0;
+	// Coverage instead of a hard in/out test: the feather widens with distance, where Minecraft's silhouette
+	// moves most sub-pixel for a given camera turn and its depth quantisation is coarsest.
+	const float feather = max(0.01, zh * 0.004) * EdgeDepthSoft;
+	const float visible = saturate(0.5 + (allow - (zm - zh)) / (2.0 * max(feather, 1e-4)));
 	const float cover = world.a * visible;
 	outColor = float4(relight(world.rgb, uv, zm) * visible + host * (1.0 - cover), 1.0);
 	outInfo = float4(cover, cover > 0.0 ? zm : 0.0, zh, 0.0);

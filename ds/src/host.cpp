@@ -154,7 +154,8 @@ namespace host
 			g_haveOffset = false;
 			g_viewSent = 0;
 			g_ws.send(g_buildMode && g_firstPersonBuild ? "{\"t\":\"hand\",\"hidden\":false}" : "{\"t\":\"hand\",\"hidden\":true}");
-			g_ws.send(g_buildMode && !g_firstPersonBuild ? "{\"t\":\"crosshair\",\"hidden\":true}" : "{\"t\":\"crosshair\",\"hidden\":false}");
+			g_ws.send("{\"t\":\"crosshair\",\"hidden\":true}");
+			g_ws.send(g_buildMode ? "{\"t\":\"outline\",\"hidden\":false}" : "{\"t\":\"outline\",\"hidden\":true}");
 			// DS's camera sits a few metres behind Sam: give Minecraft's hand the reach to build in front of him
 			g_ws.send("{\"t\":\"cmd\",\"c\":\"attribute @p minecraft:block_interaction_range base set 64\"}");
 			g_ws.send("{\"t\":\"cmd\",\"c\":\"attribute @p minecraft:entity_interaction_range base set 12\"}");
@@ -307,7 +308,8 @@ namespace host
 		// third-person building keeps DS's camera and aims from Sam's head along the view (no crosshair: the frame shows)
 		const bool fp = game::set_first_person(on && fp_build, 0.25f);
 		g_ws.send(on && fp_build ? "{\"t\":\"hand\",\"hidden\":false}" : "{\"t\":\"hand\",\"hidden\":true}");
-		g_ws.send(on && !fp_build ? "{\"t\":\"crosshair\",\"hidden\":true}" : "{\"t\":\"crosshair\",\"hidden\":false}");
+		g_ws.send("{\"t\":\"crosshair\",\"hidden\":true}"); // Minecraft's crosshair stays out of the composite
+		g_ws.send(on ? "{\"t\":\"outline\",\"hidden\":false}" : "{\"t\":\"outline\",\"hidden\":true}");
 		logf("build mode %s (%s person%s)", on ? "on" : "off", fp_build ? "first" : "third", fp ? "" : ", camera export unavailable");
 	}
 
