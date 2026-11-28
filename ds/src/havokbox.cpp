@@ -135,7 +135,7 @@ namespace havokbox
 			return pcr;
 		}
 
-		void *spawn_raw(const double c[3])
+		void *spawn_raw(const double c[3], void *owner, uint32_t filter)
 		{
 			void *w = world();
 			if (w == nullptr)
@@ -146,7 +146,7 @@ namespace havokbox
 			fn<FnCtor>(0x1c36da0)(pci);
 			add_ref(g_pcr);
 			*reinterpret_cast<void **>(static_cast<char *>(pci) + 0x30) = g_pcr;
-			virt<VSetFilter>(pci, 0x68)(pci, *reinterpret_cast<uint32_t *>(static_cast<char *>(g_pcr) + 0x50));
+			virt<VSetFilter>(pci, 0x68)(pci, filter);
 			*reinterpret_cast<uint32_t *>(static_cast<char *>(pci) + 0x94) = *reinterpret_cast<uint32_t *>(static_cast<char *>(g_pcr) + 0x3c);
 			fn<FnApplyQuality>(0x1c3b760)(pci);
 			virt<VSetMotion>(pci, 0xe8)(pci, 3); // Static
@@ -157,6 +157,8 @@ namespace havokbox
 			fn<FnWorldObj>(0x1c17700)(w, pci); // the world keeps its own reference
 			add_ref(pci);                       // ours
 			fn<FnMsgDtor>(0x19f0360)(&msg);
+			// Publish the weak owner only after every fallible native construction call has returned.
+			*reinterpret_cast<void **>(static_cast<char *>(pci) + 0x60) = owner;
 			return pci;
 		}
 
@@ -183,12 +185,12 @@ namespace havokbox
 				return nullptr;
 			}
 		}
-		void *guarded_spawn(const double *c, bool &faulted)
+		void *guarded_spawn(const double *c, void *owner, uint32_t filter, bool &faulted)
 		{
 			faulted = false;
 			__try
 			{
-				return spawn_raw(c);
+				return spawn_raw(c, owner, filter);
 			}
 			__except (EXCEPTION_EXECUTE_HANDLER)
 			{
@@ -240,13 +242,44 @@ namespace havokbox
 		if (!available() || physics::thread_slot() == 0)
 			return nullptr;
 		bool faulted = false;
-		void *pci = guarded_spawn(centre, faulted);
+		void *pci = guarded_spawn(centre, nullptr,
+			*reinterpret_cast<uint32_t *>(static_cast<char *>(g_pcr) + 0x50), faulted);
 		if (faulted)
 		{
 			g_broken = true;
 			logf("havokbox: spawn FAULTED at %.2f %.2f %.2f, boxes disabled", centre[0], centre[1], centre[2]);
 		}
 		return pci;
+	}
+
+	void *spawn_owned(const double centre[3], void *owner, uint32_t filter)
+	{
+		if (owner == nullptr || !available() || physics::thread_slot() == 0)
+			return nullptr;
+		bool faulted = false;
+		void *pci = guarded_spawn(centre, owner, filter, faulted);
+		if (faulted)
+		{
+			g_broken = true;
+			logf("havokbox: owned cube spawn FAULTED; no retry");
+		}
+		return pci;
+	}
+
+	bool detach_owner(void *box)
+	{
+		if (box == nullptr)
+			return true;
+		__try
+		{
+			*reinterpret_cast<void **>(static_cast<char *>(box) + 0x60) = nullptr;
+			return true;
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			logf("havokbox: owned cube detach FAULTED");
+			return false;
+		}
 	}
 
 	bool remove(void *box)

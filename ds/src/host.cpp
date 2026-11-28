@@ -3,6 +3,7 @@
 #include "ground.h"
 #include "physground.h"
 #include "solid.h"
+#include "tnt_bridge.h"
 #include "damage.h"
 #include "mobs.h"
 #include "log.h"
@@ -242,6 +243,54 @@ namespace host
 				if (m.find("\"t\":\"mobs\"") != std::string::npos)
 				{
 					mobs::on_mobs(m);
+					continue;
+				}
+				if (m.find("\"t\":\"blockcargo\"") != std::string::npos)
+				{
+					int x, y, z;
+					char identifier[160]{};
+					const size_t at = m.find("\"pos\":[");
+					const size_t id = m.find("\"block\":\"");
+					if (at != std::string::npos && id != std::string::npos
+						&& std::sscanf(m.c_str() + at + 7, "%d,%d,%d", &x, &y, &z) == 3
+						&& std::sscanf(m.c_str() + id + 9, "%159[^\"]", identifier) == 1)
+						tnt_bridge::on_player_block(x, y, z, identifier);
+					continue;
+				}
+				if (m.find("\"t\":\"blockcargoremoved\"") != std::string::npos)
+				{
+					int x, y, z;
+					const size_t at = m.find("\"pos\":[");
+					if (at != std::string::npos && std::sscanf(m.c_str() + at + 7, "%d,%d,%d", &x, &y, &z) == 3)
+						tnt_bridge::on_block_removed(x, y, z);
+					continue;
+				}
+				if (m.find("\"t\":\"tntplaced\"") != std::string::npos)
+				{
+					// the player placed a TNT block through the build passthrough: bridge it (own fuse, then light)
+					double pos[3];
+					const size_t at = m.find("\"pos\":[");
+					if (std::sscanf(m.c_str() + at + 7, "%lf,%lf,%lf", &pos[0], &pos[1], &pos[2]) == 3)
+						tnt_bridge::on_player_tnt(int(pos[0]), int(pos[1]), int(pos[2]));
+					continue;
+				}
+				if (m.find("\"t\":\"tntignite\"") != std::string::npos)
+				{
+					// the player attacked a TNT block: light it now
+					double pos[3];
+					const size_t at = m.find("\"pos\":[");
+					if (std::sscanf(m.c_str() + at + 7, "%lf,%lf,%lf", &pos[0], &pos[1], &pos[2]) == 3)
+						tnt_bridge::on_player_shot_tnt(int(pos[0]), int(pos[1]), int(pos[2]));
+					continue;
+				}
+				if (m.find("\"t\":\"tntremoved\"") != std::string::npos)
+				{
+					// the TNT block left without this bridge (primed with flint and steel, broken, blown up):
+					// its helper cargo is the same TNT, so it must not stay behind as a second parcel
+					double pos[3];
+					const size_t at = m.find("\"pos\":[");
+					if (std::sscanf(m.c_str() + at + 7, "%lf,%lf,%lf", &pos[0], &pos[1], &pos[2]) == 3)
+						tnt_bridge::on_block_removed(int(pos[0]), int(pos[1]), int(pos[2]));
 					continue;
 				}
 				if (m.find("\"t\":\"explosion\"") != std::string::npos)
