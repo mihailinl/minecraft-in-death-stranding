@@ -2,12 +2,15 @@ package dev.rehan.passthrough.client;
 
 import com.google.gson.JsonObject;
 import dev.rehan.passthrough.Passthrough;
+import dev.rehan.passthrough.GroundBlock;
 import dev.rehan.passthrough.client.mixin.KeyMappingAccessor;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import org.lwjgl.sdl.SDLVideo;
 
 /** Host input, applied on the client thread: the host window has the focus, so Minecraft never sees these itself. */
@@ -42,6 +45,14 @@ final class ClientInput {
 					&& BuiltInRegistries.ITEM.getKey(player.getMainHandItem().getItem()).getPath().endsWith("_sword")) {
 					// a sword swing: the host hits what's in front of Steve in its own world
 					Passthrough.events.accept("{\"t\":\"melee\"}");
+				}
+
+				if (k.equals("attack") && down && minecraft.hitResult instanceof BlockHitResult hit
+					&& hit.getType() == HitResult.Type.BLOCK && minecraft.level != null
+					&& GroundBlock.isGround(minecraft.level.getBlockState(hit.getBlockPos()))) {
+					// the host's ground is not diggable: forwarding the attack only started a break the server
+					// refuses, which showed as the dig sound and the block flickering away and back
+					return;
 				}
 
 				if (key != null) {
