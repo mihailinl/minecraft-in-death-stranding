@@ -29,6 +29,11 @@ namespace physground
 		constexpr int kBandShift = 3;
 		constexpr int kRefreshRadius = 12;
 		constexpr ULONGLONG kRefreshMs = 8000;
+		// A column whose rays all missed (collision not streamed in yet, a fast travel, a level change without a
+		// re-level) used to be dropped for good: that leaves a level with no ground in Minecraft at all while DS's
+		// own collision sees a floor. Abandoned columns are retried instead, backing off up to a minute.
+		constexpr ULONGLONG kRetryMinMs = 8000;
+		constexpr ULONGLONG kRetryMaxMs = 60000;
 
 		struct Column
 		{
@@ -36,6 +41,8 @@ namespace physground
 			bool done = false;
 			int band = 0;      // Sam's feet block when it was asked
 			ULONGLONG at = 0;  // when
+			ULONGLONG retryAt = 0;
+			unsigned backoff = kRetryMinMs;
 		};
 
 		bool g_enabled = true;
@@ -108,14 +115,19 @@ namespace physground
 				break;
 			const int x = px + dx, z = pz + dz;
 			Column &col = g_state[column_key(x, z)];
-			if (col.misses <= -kMaxMisses)
-				continue;
 			if (col.done)
 			{
 				const bool shifted = std::abs(col.band - feet_block) >= kBandShift;
 				const bool stale = dx * dx + dz * dz <= kRefreshRadius * kRefreshRadius && now - col.at > kRefreshMs;
 				if (!shifted && !stale)
 					continue;
+			}
+			else if (col.misses <= -kMaxMisses)
+			{
+				// gave up on this column earlier: look again once its backoff has passed
+				if (now < col.retryAt)
+					continue;
+				col.misses = 0;
 			}
 			// Minecraft column (x, z) covers DS x in [x, x+1) and y in (-z-1, -z]: probe its centre
 			const double cx = x + 0.5, cy = -(z + 0.5);
@@ -126,16 +138,33 @@ namespace physground
 				{
 					--col.misses;
 					++g_stats.misses;
+					if (col.misses <= -kMaxMisses)
+					{
+						// nothing here yet: keep the column, retry it after a growing pause
+						col.retryAt = now + col.backoff;
+						col.backoff = std::min<unsigned>(unsigned(kRetryMaxMs), col.backoff * 2);
+					}
 				}
 				continue;
 			}
 			const bool first = !col.done;
 			col.done = true;
+			col.backoff = unsigned(kRetryMinMs);
 			col.band = feet_block;
 			col.at = now;
 			if (first)
 				++g_stats.columns;
 			const int top = int(std::floor(top_z + y_off + 0.5)) - 1;
+			// The surface inside that cell, in sixteenths of a block: Death Stranding's ground is smooth and a
+			// whole-block barrier rounded it up by up to a metre, so a low kerb stopped Minecraft's crosshair like
+			// a wall. Minecraft copies the measured height instead (a partial block, see GroundBlock.java).
+			const double surf = top_z + y_off;
+			int surfTop = int(std::floor(surf));
+			int surf16 = int(std::lround((surf - surfTop) * 16.0));
+			if (surf16 < 1)
+				surf16 = 1; // a surface on the cell floor is at least the thinnest step
+			else if (surf16 > 16)
+				surf16 = 16;
 
 			// the band around Sam's height: which blocks does DS's collision actually fill? (walls, floors, posts,
 			// fences, also ones the centre ray missed; the air inside buildings and under bridges stays air)
@@ -192,7 +221,7 @@ namespace physground
 				++n;
 				i = j + 1;
 			}
-			std::snprintf(e, sizeof(e), "%s%d,%d,%d", columns.empty() ? "" : ",", x, z, n);
+			std::snprintf(e, sizeof(e), "%s%d,%d,%d,%d,%d", columns.empty() ? "" : ",", x, z, n, surfTop, surf16);
 			columns += e;
 			columns += runs;
 		}

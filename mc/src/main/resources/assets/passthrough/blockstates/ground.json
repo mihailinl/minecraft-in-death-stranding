@@ -1,0 +1,19 @@
+{
+  "variants": {
+    "height=1": { "model": "passthrough:block/ground" },
+    "height=2": { "model": "passthrough:block/ground" },
+    "height=3": { "model": "passthrough:block/ground" },
+    "height=4": { "model": "passthrough:block/ground" },
+    "height=5": { "model": "passthrough:block/ground" },
+    "height=6": { "model": "passthrough:block/ground" },
+    "height=7": { "model": "passthrough:block/ground" },
+    "height=8": { "model": "passthrough:block/ground" },
+    "height=9": { "model": "passthrough:block/ground" },
+    "height=10": { "model": "passthrough:block/ground" },
+    "height=11": { "model": "passthrough:block/ground" },
+    "height=12": { "model": "passthrough:block/ground" },
+    "height=13": { "model": "passthrough:block/ground" },
+    "height=14": { "model": "passthrough:block/ground" },
+    "height=15": { "model": "passthrough:block/ground" }
+  }
+}

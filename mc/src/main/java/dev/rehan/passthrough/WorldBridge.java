@@ -79,9 +79,11 @@ public final class WorldBridge {
 	}
 
 	/**
-	 * What the host's collision says each column holds, in the heights it asked: {x, z, n, (yLo, yHi, solid) x n, ...}.
-	 * Solid runs become barriers (only air is replaced); in the others, barriers we put there before are taken away
-	 * (collision that streamed in late, a structure built or gone, the host looking again from another height).
+	 * What the host's collision says each column holds, in the heights it asked:
+	 * {x, z, n, topY, top16, (yLo, yHi, solid) x n, ...}. Solid runs become barriers (only air is replaced); the
+	 * column's surface cell (topY) then becomes a {@link GroundBlock} of height top16/16 of a block, so the aim
+	 * follows Death Stranding's real surface instead of a whole block rounded up over it; in the others, barriers
+	 * we put there before are taken away (collision that streamed in late, a structure built or gone).
 	 */
 	public static void columns(final int[] data) {
 		MinecraftServer s = server;
@@ -96,9 +98,11 @@ public final class WorldBridge {
 			BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
 			placingGround = true;
 			int i = 0;
-			while (i + 2 < data.length) {
-				int x = data[i], z = data[i + 1], n = data[i + 2];
-				i += 3;
+			int columns = 0, added = 0, removed = 0, surfaces = 0;
+			while (i + 4 < data.length) {
+				int x = data[i], z = data[i + 1], n = data[i + 2], topY = data[i + 3], top16 = data[i + 4];
+				i += 5;
+				columns++;
 				for (int r = 0; r < n && i + 2 < data.length; r++, i += 3) {
 					int lo = data[i], hi = data[i + 1];
 					boolean solid = data[i + 2] != 0;
@@ -111,16 +115,60 @@ public final class WorldBridge {
 							if (level.getBlockState(pos).isAir()) {
 								level.setBlock(pos, barrier, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
 								barriers.add(pos.immutable());
+								added++;
 							}
-						} else if (barriers.remove(pos) && level.getBlockState(pos).is(Blocks.BARRIER)) {
+						} else if (barriers.remove(pos) && isGround(level.getBlockState(pos))) {
 							level.setBlock(pos, air, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
+							removed++;
+						}
+					}
+				}
+
+				// the measured surface: a partial block whose top face is the height Death Stranding found
+				if (top16 >= 1 && top16 <= 15) {
+					pos.set(x, topY, z);
+					if (level.isInWorldBounds(pos)) {
+						BlockState cur = level.getBlockState(pos);
+						if (cur.is(Blocks.BARRIER) || cur.is(GroundBlock.BLOCK)) {
+							BlockState surface = GroundBlock.BLOCK.defaultBlockState().setValue(GroundBlock.HEIGHT, top16);
+							if (cur != surface) {
+								level.setBlock(pos, surface, Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
+								surfaces++;
+							}
+							barriers.add(pos.immutable());
 						}
 					}
 				}
 			}
 
 			placingGround = false;
+			colsetMessages++;
+			colsetColumns += columns;
+			colsetAdded += added;
+			colsetRemoved += removed;
+			colsetSurfaces += surfaces;
+			// DSMC diagnostics: proves whether the host's columns reach the world and put barriers down
+			if (colsetMessages % 60 == 0) {
+				Passthrough.LOG.info("colset: {} messages, {} columns, {} barriers added, {} removed, {} surfaces, {} live",
+					colsetMessages, colsetColumns, colsetAdded, colsetRemoved, colsetSurfaces, barriers.size());
+			}
 		});
+	}
+
+	/** Our own ground: the plain barrier and the partial {@link GroundBlock} that replaced it where it was measured. */
+	private static boolean isGround(final BlockState state) {
+		return GroundBlock.isGround(state);
+	}
+
+	private static int colsetMessages, colsetColumns, colsetAdded, colsetRemoved, colsetSurfaces;
+
+	/**
+	 * True for a barrier this bridge placed: Death Stranding's own ground copied into Minecraft. It is not a
+	 * Minecraft block the player may dig: breaking it took a hole out of the floor and the next scan put it back,
+	 * which is what made the ground feel like an invisible field you could dig into.
+	 */
+	public static boolean isGroundBarrier(final BlockPos pos) {
+		return barriers.contains(pos);
 	}
 
 	/** Remove every barrier we placed (e.g. when the host teleports somewhere else). */
@@ -134,7 +182,7 @@ public final class WorldBridge {
 			ServerLevel level = s.overworld();
 			placingGround = true;
 			for (BlockPos pos : barriers) {
-				if (level.getBlockState(pos).is(Blocks.BARRIER)) {
+				if (isGround(level.getBlockState(pos))) {
 					level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
 				}
 			}
@@ -160,7 +208,8 @@ public final class WorldBridge {
 	private static boolean solidForHost(final ServerLevel level, final BlockPos pos, final BlockState state) {
 		// the Nether's ground is the host's own ground turned: nothing to collide with that isn't there already
 		// (the GTA original left the Nether's ground out: it stood on GTA's own ground. In DS it gets collision too.)
-		return !state.isAir() && !state.is(Blocks.BARRIER) && !state.getCollisionShape(level, pos).isEmpty();
+		return !state.isAir() && !state.is(Blocks.BARRIER) && !state.is(GroundBlock.BLOCK)
+			&& !state.getCollisionShape(level, pos).isEmpty();
 	}
 
 	/** Arrows the host already hit something with (they stay where they hit and aren't reported again). */

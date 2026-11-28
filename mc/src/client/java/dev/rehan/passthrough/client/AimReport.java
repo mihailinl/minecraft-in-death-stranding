@@ -28,8 +28,10 @@ public final class AimReport {
 		String message;
 		if (minecraft.hitResult instanceof BlockHitResult hit && hit.getType() == HitResult.Type.BLOCK) {
 			BlockPos at = hit.getBlockPos();
-			BlockPos place = at.relative(hit.getDirection());
 			boolean block = minecraft.player.getMainHandItem().getItem() instanceof BlockItem;
+			// Where the block actually goes: a replaceable target (the host's own ground, snow, grass) is
+			// replaced in place, so the frame belongs in that cell instead of one above it.
+			BlockPos place = block && minecraft.level.getBlockState(at).canBeReplaced() ? at : at.relative(hit.getDirection());
 			message = String.format(Locale.ROOT, "{\"t\":\"aim\",\"hit\":[%d,%d,%d],\"place\":[%d,%d,%d],\"block\":%b}",
 				at.getX(), at.getY(), at.getZ(), place.getX(), place.getY(), place.getZ(), block);
 		} else {
