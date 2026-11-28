@@ -4,11 +4,13 @@ import com.google.gson.JsonObject;
 import dev.rehan.passthrough.Passthrough;
 import dev.rehan.passthrough.GroundBlock;
 import dev.rehan.passthrough.client.mixin.KeyMappingAccessor;
+import java.util.Locale;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import org.lwjgl.sdl.SDLVideo;
@@ -45,6 +47,15 @@ final class ClientInput {
 					&& BuiltInRegistries.ITEM.getKey(player.getMainHandItem().getItem()).getPath().endsWith("_sword")) {
 					// a sword swing: the host hits what's in front of Steve in its own world
 					Passthrough.events.accept("{\"t\":\"melee\"}");
+				}
+
+				if (k.equals("attack") && down && minecraft.hitResult instanceof BlockHitResult hit
+					&& hit.getType() == HitResult.Type.BLOCK && minecraft.level != null
+					&& minecraft.level.getBlockState(hit.getBlockPos()).is(Blocks.TNT)) {
+					// attacking a TNT block lights it: the DS bridge schedules the ignition (vanilla did nothing here)
+					final net.minecraft.core.BlockPos at = hit.getBlockPos();
+					Passthrough.events.accept(String.format(Locale.ROOT, "{\"t\":\"tntignite\",\"pos\":[%d,%d,%d]}",
+						at.getX(), at.getY(), at.getZ()));
 				}
 
 				if (k.equals("attack") && down && minecraft.hitResult instanceof BlockHitResult hit

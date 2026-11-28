@@ -6,6 +6,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -31,6 +32,10 @@ public final class WorldBridge {
 	private static final Map<BlockPos, Boolean> changes = new LinkedHashMap<>();
 	/** While placing or removing the host's own ground: those changes aren't news to the host (server thread only). */
 	private static boolean placingGround;
+	/** Coordinates we ourselves set to TNT on the bridge's behalf (any thread): one entry per bridge block. */
+	private static final Set<BlockPos> ownTntPlacements = ConcurrentHashMap.newKeySet();
+	/** User blocks. DS filters by its registry; no duplicated block/helper list in Java. */
+	private static final Map<BlockPos, String> knownCargoBlocks = new LinkedHashMap<>();
 
 	private WorldBridge() {
 	}
@@ -42,6 +47,8 @@ public final class WorldBridge {
 	static void detach() {
 		server = null;
 		barriers.clear();
+		knownCargoBlocks.clear();
+		ownTntPlacements.clear();
 	}
 
 	public static boolean ready() {
@@ -199,6 +206,14 @@ public final class WorldBridge {
 			return;
 		}
 
+		if (command.startsWith("setblock ") && command.endsWith(" minecraft:tnt")) {
+			// the host bridge's own block: remember, so onBlockChanged doesn't announce it back to DS
+			final String[] parts = command.split(" ");
+			try {
+				ownTntPlacements.add(new BlockPos(Integer.parseInt(parts[1]), Integer.parseInt(parts[2]), Integer.parseInt(parts[3])));
+			} catch (final NumberFormatException ignored) {
+			}
+		}
 		s.execute(() -> {
 			Passthrough.LOG.info("command: {}", command);
 			s.getCommands().performPrefixedCommand(s.createCommandSourceStack(), command);
@@ -306,8 +321,31 @@ public final class WorldBridge {
 
 		Nether.onBlockChanged(pos, state);
 		if (!placingGround) {
+			// Report identity transitions, not block-state-only changes. Host ground/barriers
+			// must never produce thousands of cargo parcels. Removal precedes replacement.
+			String id = solidForHost(level, pos, state)
+				? BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString() : null;
+			String previous = knownCargoBlocks.get(pos);
+			if (!java.util.Objects.equals(previous, id)) {
+				if (previous != null) {
+					knownCargoBlocks.remove(pos);
+					Passthrough.events.accept(String.format(Locale.ROOT,
+						"{\"t\":\"blockcargoremoved\",\"pos\":[%d,%d,%d]}", pos.getX(), pos.getY(), pos.getZ()));
+				}
+				if (id != null) {
+					knownCargoBlocks.put(pos.immutable(), id);
+					if (!state.is(Blocks.TNT) || !ownTntPlacements.remove(pos)) {
+						announceCargo(pos, id);
+					}
+				}
+			}
 			changes.put(pos.immutable(), solidForHost(level, pos, state));
 		}
+	}
+
+	private static void announceCargo(final BlockPos pos, final String id) {
+		Passthrough.events.accept(String.format(Locale.ROOT,
+			"{\"t\":\"blockcargo\",\"block\":\"%s\",\"pos\":[%d,%d,%d]}", id, pos.getX(), pos.getY(), pos.getZ()));
 	}
 
 	/**
@@ -369,6 +407,9 @@ public final class WorldBridge {
 
 						BlockState state = level.getBlockState(p);
 						if (solidForHost(level, p, state)) {
+							String id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
+							knownCargoBlocks.put(p.immutable(), id);
+							announceCargo(p, id);
 							changes.put(p.immutable(), true);
 							found++;
 						}

@@ -171,3 +171,16 @@ ground from depth or Sam's feet, and only then interactions (Minecraft TNT → D
   effects (`DsUiActive`). User: "interface looks good, work well".
 - 2026-10-04 DS's clip planes are given to the compositor from DS's own camera every frame. Before, only the Minecraft
   link set them, so without it DS's depth came out 25% too near.
+- 2026-11-19 **The Odradek scanner and the terrain question.** Asked whether the scanner's ground mesh (topology and
+  danger dots) could feed the crossover. Findings: `ds.exe` has no terrain script binding - the complete
+  `NodeGraphBindings::` set is `sIntersectLine`, `sIntersectSphere`, `sIntersectSweptSphere`, `sCalculateWaterDepth`,
+  `sEntityImpactEffect`, `sDismount` plus RTTI setters and camera/menu calls, i.e. collision queries only, which is
+  what `physics.cpp` already calls. The engine does have terrain classes (`HeightTerrain`, `HeightFieldRegion`,
+  `BlockCompressedHeightFieldGeometry`, `TerrainInteractionLayerManager`) but they are Decima reflection types, not
+  MSVC classes: `tools/re/terrain_rtti.py` finds their entries in Decima's own registry (.data, 0x38-byte entries:
+  type id, name pointer, shared pointer) and no complete-object-locator/vtable chain, so there is no vtable to walk
+  to a height query. The decisive point is behavioural: the scan mesh covers player-built structures, which a
+  terrain heightfield does not contain, so the scanner samples the *collision* world - the same layer-96/"what stops
+  Sam" rays `physground.cpp` already uses, only denser and in one burst instead of a per-frame budget. Conclusion:
+  there is no separate terrain query to win; if the ground copy needs more reach or finer resolution, raise
+  `physground`'s per-frame budget or column radius rather than reaching for the terrain system.
