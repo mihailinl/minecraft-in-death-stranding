@@ -45,8 +45,6 @@ namespace
 	bool g_resolved = false;
 	char g_status[256] = "not resolved";
 	game::Snapshot g_snap;
-	uint64_t g_frame = 0;
-	FILE *g_log = nullptr;
 
 	// first person (build mode) wants a wider view than DS's third-person 45.75 degrees
 	bool g_fovOverride = false; // DS recomputes the FOV every frame: a plain write flickers (see "Find FOV writer")
@@ -301,7 +299,7 @@ namespace
 
 	void on_present(effect_runtime *runtime)
 	{
-		++g_frame;
+		addon_log::next_frame();
 		if (!g_resolved)
 			return;
 		static bool started = false;
@@ -520,21 +518,6 @@ namespace
 	}
 }
 
-void logf(const char *fmt, ...)
-{
-	if (g_log == nullptr)
-		return;
-	SYSTEMTIME t;
-	GetLocalTime(&t);
-	std::fprintf(g_log, "%02d:%02d:%02d.%03d f%llu ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, (unsigned long long)g_frame);
-	va_list args;
-	va_start(args, fmt);
-	std::vfprintf(g_log, fmt, args);
-	va_end(args);
-	std::fputc('\n', g_log);
-	std::fflush(g_log);
-}
-
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
 {
 	switch (reason)
@@ -543,13 +526,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
 		if (!reshade::register_addon(module))
 			return FALSE;
 		ui::install(); // DS's UI over Minecraft (one add-on per process does it)
-		{
-			wchar_t path[MAX_PATH];
-			GetModuleFileNameW(nullptr, path, MAX_PATH);
-			if (wchar_t *slash = wcsrchr(path, L'\\'))
-				wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"dsmc.log");
-			_wfopen_s(&g_log, path, L"a");
-		}
+		addon_log::open(L"dsmc.log");
 		logf("---- DSMC loaded");
 		guard::install();
 		g_resolved = game::resolve(g_status, sizeof(g_status));
@@ -571,8 +548,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
 		ui::uninstall();
 		compositor::unregister(module);
 		reshade::unregister_addon(module);
-		if (g_log)
-			std::fclose(g_log);
+		addon_log::close();
 		break;
 	}
 	return TRUE;

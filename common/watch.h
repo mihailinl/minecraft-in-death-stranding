@@ -1,5 +1,5 @@
 #pragma once
-// Hardware write-watchpoint on all game threads: logs which code writes an address (WATCH lines in dsmc.log).
+// Hardware write-watchpoint on all game threads: logs which code writes an address (WATCH lines in the calling add-on's log).
 #include <cstdint>
 
 namespace watch

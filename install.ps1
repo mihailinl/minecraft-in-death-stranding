@@ -39,7 +39,7 @@ if ($Remove) {
 }
 
 if (-not (Test-Path (Join-Path $GameDir 'dxgi.dll'))) {
-	Write-Warning "no dxgi.dll in $GameDir: install ReShade (with full add-on support) for ds.exe first"
+	Write-Warning "no dxgi.dll in ${GameDir}: install ReShade (with full add-on support) for ds.exe first"
 }
 $addon = Join-Path $root 'ds\build\dsmc.addon64'
 if (-not (Test-Path $addon)) { throw "build ds\build\dsmc.addon64 first (ds\build.bat)" }
