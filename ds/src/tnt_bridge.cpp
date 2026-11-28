@@ -125,6 +125,8 @@ namespace tnt_bridge
 			uintptr_t helperResource = 0;      // the Ceramics item the record held at link; never changes
 			ULONGLONG queued = 0;
 			bool diagLogged = false;           // the one "no helper yet" diagnostic was written
+			uintptr_t bodySeen = 0;            // the body helper_body last resolved, and since when (realization settle)
+			ULONGLONG bodySince = 0;
 			ULONGLONG restSince = 0;           // put-down parcel: its body has been still since this tick
 			double restPos[3] = {};
 			bool labelLogged = false;          // first successful display-name swap logged and counted
@@ -965,6 +967,20 @@ namespace tnt_bridge
 			uintptr_t entity = 0, body = 0;
 			if (!helper_body(cell, entity, body))
 				return; // realization can lag the cargo-table insertion; no native mutation yet
+			{
+				// Only a body the game has finished realizing: the same body for kBodySettleMs. A garage vehicle
+				// withdrawal re-creates every nearby cargo body; re-pinning them on the very next frame crashed DS
+				// mid-rebuild (3 of 12 helpers pinned, then gone, no fault the guard could catch).
+				const ULONGLONG now = GetTickCount64();
+				if (body != cell.bodySeen)
+				{
+					cell.bodySeen = body;
+					cell.bodySince = now;
+					return;
+				}
+				if (now - cell.bodySince < tnt_bridge_policy::kBodySettleMs)
+					return;
+			}
 			if (cell.placedByBridge)
 			{
 				// A parcel Sam just set down or threw: pin it only once its own physics body is a plain

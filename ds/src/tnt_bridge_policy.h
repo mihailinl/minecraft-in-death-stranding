@@ -46,6 +46,7 @@ namespace tnt_bridge_policy
 	constexpr unsigned kCarriedTntSettleMs = 700; // a carried TNT reading stable this long is resting somewhere
 	constexpr double kCarriedTntSamGapM = 0.75;  // and that resting spot counts as Sam's HANDS until he is this far away
 	constexpr double kCarriedTntSettleM = 0.5;   // reference drift allowed across the settle window
+	constexpr unsigned kBodySettleMs = 400;      // a helper's body must stay the same this long before it is pinned
 	constexpr unsigned kPutDownRestMs = 400;     // a put-down parcel's own body is still this long before it is pinned
 	constexpr double kCarriedTntRestM = 0.8;    // a put-down bag rests within this height above its own support
 
