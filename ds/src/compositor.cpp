@@ -1,4 +1,5 @@
 #include "compositor.h"
+#include "frame_upload.h"
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
@@ -6,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <vector>
 #include <reshade.hpp>
 
 using namespace reshade::api;
@@ -64,6 +66,8 @@ namespace
 	Layer g_world, g_depth, g_overlay;
 	uint32_t g_width = 0, g_height = 0;
 	bool g_hasFrame = false;
+	frame_upload::Ring g_uploads;
+	std::vector<uint8_t> g_fallbackPixels;
 	float g_mcNear = 0.05f, g_mcFar = 2048.0f;
 	int32_t g_mcFlags = 7;
 
@@ -126,8 +130,12 @@ namespace
 		return true;
 	}
 
-	void destroy_layers(device *dev)
+	void destroy_layers(effect_runtime *runtime)
 	{
+		device *dev = runtime->get_device();
+		// Upload buffers AND sampled textures can still be referenced by the GPU.
+		runtime->get_command_queue()->wait_idle();
+		g_uploads.reset(dev);
 		for (Layer *layer : {&g_world, &g_depth, &g_overlay})
 		{
 			if (layer->srv.handle != 0)
@@ -138,6 +146,7 @@ namespace
 		}
 		g_width = g_height = 0;
 		g_hasFrame = false;
+		g_lastPublish = -1;
 	}
 
 	bool create_layer(device *dev, Layer &layer, uint32_t w, uint32_t h, format fmt)
@@ -169,18 +178,19 @@ namespace
 		const int64_t seq = read<int64_t>(desc);
 		if (seq & 1)
 			return;
+		MemoryBarrier();
 		const uint32_t w = read<uint32_t>(desc + 24), h = read<uint32_t>(desc + 28);
-		if (w == 0 || h == 0)
+		if (w == 0 || h == 0 || uint64_t(w) * h * 12 > uint64_t(g_stride))
 			return;
 		device *dev = runtime->get_device();
 		if (w != g_width || h != g_height)
 		{
-			destroy_layers(dev);
+			destroy_layers(runtime);
 			if (!create_layer(dev, g_world, w, h, format::r8g8b8a8_unorm) ||
 				!create_layer(dev, g_depth, w, h, format::r32_float) ||
 				!create_layer(dev, g_overlay, w, h, format::r8g8b8a8_unorm))
 			{
-				destroy_layers(dev);
+				destroy_layers(runtime);
 				return;
 			}
 			g_width = w;
@@ -189,29 +199,55 @@ namespace
 		}
 		const uint8_t *base = g_view + kHeader + g_stride * slot;
 		const size_t layer = size_t(w) * h * 4;
-		subresource_data data;
-		data.row_pitch = w * 4;
-		data.slice_pitch = static_cast<uint32_t>(layer);
-		data.data = const_cast<uint8_t *>(base);
-		dev->update_texture_region(data, g_world.tex, 0);
-		data.data = const_cast<uint8_t *>(base + layer);
-		dev->update_texture_region(data, g_depth.tex, 0);
-		data.data = const_cast<uint8_t *>(base + 2 * layer);
-		dev->update_texture_region(data, g_overlay.tex, 0);
-		if (read<int64_t>(desc) != seq)
-			return; // Minecraft rewrote the slot mid-copy: show the next one instead
+		const float nearClip = read<float>(desc + 32), farClip = read<float>(desc + 36);
+		const int flags = read<int32_t>(desc + 44);
+		const Pose pose{read<float>(desc + 72), read<float>(desc + 76), read<float>(desc + 80), read<float>(desc + 40),
+			read<double>(desc + 48), read<double>(desc + 56), read<double>(desc + 64), true};
+		auto validate = [&] { MemoryBarrier(); return read<int64_t>(desc) == seq; };
+		const resource textures[3] = {g_world.tex, g_depth.tex, g_overlay.tex};
+		const auto result = g_uploads.upload(dev, runtime->get_command_queue(), textures, w, h, base, validate);
+		if (result == frame_upload::Result::busy || result == frame_upload::Result::stale)
+			return;
+		if (result == frame_upload::Result::unavailable)
+		{
+			command_list *cmd = runtime->get_command_queue()->get_immediate_command_list();
+			if (!cmd)
+				return;
+			static bool warned = false;
+			if (!warned)
+			{
+				warned = true;
+				reshade::log::message(reshade::log::level::warning, "DSMC: asynchronous frame upload unavailable; using synchronous fallback");
+			}
+			// Compatibility path: snapshot first, so a torn frame never partly updates the textures.
+			g_fallbackPixels.resize(layer * 3);
+			std::memcpy(g_fallbackPixels.data(), base, layer * 3);
+			if (!validate())
+				return;
+			const resource_usage from[3] = {resource_usage::shader_resource, resource_usage::shader_resource, resource_usage::shader_resource};
+			const resource_usage to[3] = {resource_usage::copy_dest, resource_usage::copy_dest, resource_usage::copy_dest};
+			cmd->barrier(3, textures, from, to);
+			for (unsigned i = 0; i < 3; ++i)
+			{
+				subresource_data data{g_fallbackPixels.data() + layer * i, w * 4, static_cast<uint32_t>(layer)};
+				dev->update_texture_region(data, textures[i], 0);
+			}
+			cmd->barrier(3, textures, to, from);
+		}
+		else
+		{
+			static bool reported = false;
+			if (!reported)
+			{
+				reported = true;
+				reshade::log::message(reshade::log::level::info, "DSMC: D3D12 frame uploads use reusable asynchronous staging buffers");
+			}
+		}
 		g_lastPublish = published;
-		g_mcNear = read<float>(desc + 32);
-		g_mcFar = read<float>(desc + 36);
-		g_mcFlags = read<int32_t>(desc + 44);
-		g_mcPose.fov = read<float>(desc + 40);
-		g_mcPose.yaw = read<float>(desc + 72);
-		g_mcPose.pitch = read<float>(desc + 76);
-		g_mcPose.roll = read<float>(desc + 80);
-		g_mcPose.x = read<double>(desc + 48);
-		g_mcPose.y = read<double>(desc + 56);
-		g_mcPose.z = read<double>(desc + 64);
-		g_mcPose.valid = true;
+		g_mcNear = nearClip;
+		g_mcFar = farClip;
+		g_mcFlags = flags;
+		g_mcPose = pose;
 		g_hasFrame = true;
 	}
 
@@ -384,7 +420,7 @@ namespace
 
 	void on_destroy_effect_runtime(effect_runtime *runtime)
 	{
-		destroy_layers(runtime->get_device());
+		destroy_layers(runtime);
 	}
 }
 
