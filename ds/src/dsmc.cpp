@@ -3,7 +3,7 @@
 //   host.cpp       the link to the Minecraft mod: camera, Sam's feet, ground, input (WebSocket 127.0.0.1:25599)
 //   compositor.cpp Minecraft's frames from /dev/shm into MCPassthrough.fx, composited against DS's depth
 //   rawinput.cpp   build mode: mouse buttons and wheel to Minecraft, hidden from DS
-// DSMC_Debug.fx draws calibration pins (F8 at Sam's feet): they must stay glued to the ground.
+// DSMC_Debug.fx draws calibration pins (F4 at Sam's feet): they must stay glued to the ground.
 #define ImTextureID ImU64
 #include <imgui.h>
 #include <reshade.hpp>
@@ -16,6 +16,7 @@
 #include "physground.h"
 #include "solid.h"
 #include "survey.h"
+#include "tnt_bridge.h"
 #include "ui.h"
 #include "damage.h"
 #include "mobs.h"
@@ -63,7 +64,8 @@ namespace
 	};
 	Feature f_rays{"DS collision -> Minecraft ground", false}, f_solid{"Minecraft blocks solid for Sam", false},
 		f_damage{"weapons and damage", false}, f_mobs{"mobs vs DS humans", false}, f_scan{"depth scan", false},
-		f_probe{"physics probe / test box", false}, f_survey{"collision layer survey", false};
+		f_probe{"physics probe / test box", false}, f_survey{"collision layer survey", false},
+		f_tnt{"TNT bridge (DS cargo damage -> Minecraft TNT)", false};
 	ULONGLONG g_readPausedUntil = 0;
 
 	template <class F>
@@ -324,6 +326,7 @@ namespace
 		guarded(f_solid, [] { solid::frame(g_snap); });
 		guarded(f_damage, [] { damage::frame(g_snap); });
 		guarded(f_mobs, [] { mobs::frame(g_snap); });
+		guarded(f_tnt, [] { tnt_bridge::frame(g_snap); });
 		guarded(f_survey, [] { survey::frame(g_snap); });
 		guarded(f_scan, [&] { ground::on_present(runtime); });
 		watch::poll();
@@ -357,7 +360,7 @@ namespace
 			host::relevel();
 			logf("relevel requested");
 		}
-		if (runtime->is_key_pressed(VK_F8))
+		if (runtime->is_key_pressed(VK_F4))
 			drop_pin();
 		if (runtime->is_key_pressed(VK_F10))
 			guarded(f_probe, [] { physics_probe(); });
@@ -400,51 +403,168 @@ namespace
 		}
 	}
 
+	void feature_warning(const Feature &feature)
+	{
+		if (!feature.broken)
+			return;
+		ImGui::PushTextWrapPos();
+		ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.3f, 1.0f), "%s is disabled after a fault. See Diagnostics.", feature.name);
+		ImGui::PopTextWrapPos();
+	}
+
 	void on_overlay(effect_runtime *)
 	{
-		ImGui::TextUnformatted(g_status);
-		ui::overlay();
-		for (const Feature *f : {&f_rays, &f_solid, &f_damage, &f_mobs, &f_scan, &f_probe, &f_survey})
-			if (f->broken)
-				ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.3f, 1.0f), "'%s' hit a fault and was switched off (see dsmc.log GUARD)", f->name);
-		const host::Stats st = host::stats();
-		ImGui::Text("Minecraft link: %s   passthrough (F7): %s   build mode (F6): %s", host::connected() ? "connected" : "waiting",
-			host::enabled() ? "on" : "off", host::build_mode() ? "ON" : "off");
-		const ground::Stats gs = ground::stats();
-		ImGui::Text("yOffset %.3f (F5 re-level + rescan)   cams %llu", st.y_offset, st.cams_sent);
-		ImGui::Text("depth scans %llu (camera still)   ground columns %d   object voxels %d   last %.1f ms", gs.scans, gs.ground_columns,
-			gs.object_voxels, gs.last_ms);
+		unsigned faults = 0;
+		for (const Feature *f :
+			{&f_rays, &f_solid, &f_damage, &f_mobs, &f_scan, &f_probe, &f_survey, &f_tnt})
+			faults += f->broken ? 1u : 0u;
+		if (faults)
+			ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.3f, 1.0f), "%u feature fault(s); see Diagnostics.", faults);
+		ImGui::SeparatorText("Minecraft connection");
+		ImGui::Text("Link: %s", host::connected() ? "connected" : "waiting for Minecraft");
 		bool on = host::enabled();
 		if (ImGui::Checkbox("Passthrough", &on))
 			host::set_enabled(on);
-		ImGui::SameLine();
+		ImGui::TextDisabled("F7 toggles passthrough");
+
+		ImGui::SeparatorText("Building");
 		bool build = host::build_mode();
 		if (ImGui::Checkbox("Build mode", &build))
 			host::set_build_mode(build);
-		ImGui::SameLine();
 		bool fp_build = host::first_person_build();
 		if (ImGui::Checkbox("Build in first person", &fp_build))
 			host::set_first_person_build(fp_build);
-		ImGui::SameLine();
 		if (ImGui::Button("Re-level"))
 			host::relevel();
+		ImGui::TextDisabled("F6 build mode | F5 re-level and rescan");
+
+		ImGui::SeparatorText("Rendering");
+		ui::overlay();
+		ImGui::SeparatorText("First-person camera");
 		ImGui::Checkbox("Wider FOV in first person", &g_fovOverride);
-		ImGui::SameLine();
-		ImGui::SetNextItemWidth(220);
+		ImGui::SetNextItemWidth(180);
 		ImGui::SliderFloat("vertical deg", &g_fovFirstPerson, 40.0f, 90.0f, "%.0f");
-		ImGui::SameLine();
-		if (ImGui::Button(watch::active() ? "watching..." : "Find FOV writer") && !watch::active() && g_snap.ok)
-			watch::start(g_snap.cam_node_ptr + 0x74, 3000);
+		ImGui::TextWrapped("Gameplay controls are here. World, Combat and Diagnostics have their own tabs.");
+	}
+
+	void on_world_overlay(effect_runtime *)
+	{
+		feature_warning(f_rays);
+		feature_warning(f_scan);
+		feature_warning(f_solid);
+		ImGui::SeparatorText("Death Stranding terrain in Minecraft");
+		bool phys = physground::enabled();
+		if (ImGui::Checkbox("Ground from DS collision", &phys))
+			physground::set_enabled(phys);
+		bool scan = ground::enabled();
+		if (ImGui::Checkbox("Depth scan (fallback: sees grass and Sam)", &scan))
+			ground::set_enabled(scan);
+
+		ImGui::SeparatorText("Minecraft blocks in Death Stranding");
+		bool solid_on = solid::enabled();
+		if (ImGui::Checkbox("Minecraft blocks solid for Sam", &solid_on))
+			solid::set_enabled(solid_on);
+
+		if (ImGui::CollapsingHeader("World activity"))
 		{
-			// the collision copy's layers (Minecraft's barriers), and how each candidate layer does where
-			// Sam stands (truth: floor under his feet, nothing in his chest)
+			const host::Stats st = host::stats();
+			const ground::Stats gs = ground::stats();
+			const physground::Stats ps = physground::stats();
+			const solid::Stats ss = solid::stats();
+			ImGui::Text("Height offset %.3f | camera updates %llu", st.y_offset, st.cams_sent);
+			ImGui::Text("Depth scans %llu | last %.1f ms", gs.scans, gs.last_ms);
+			ImGui::Text("Ground columns %d | object voxels %d", gs.ground_columns, gs.object_voxels);
+			ImGui::Text("Collision rays %llu | sphere tests %llu | %.1f ms", ps.rays, ps.tests, ps.last_ms);
+			ImGui::Text("Columns %d | solid voxels %d | misses %d | refused %d", ps.columns, ps.voxels, ps.misses, ps.refused);
+			ImGui::Text("Block collision: %s | live %d | queued %d", ss.available ? "ready" : "unavailable", ss.live, ss.queued);
+			ImGui::Text("Spawned %d | removed %d | failed %d", ss.spawned, ss.removed, ss.failed);
+		}
+	}
+
+	void on_combat_overlay(effect_runtime *)
+	{
+		feature_warning(f_damage);
+		feature_warning(f_mobs);
+		ImGui::SeparatorText("Weapons and environmental damage");
+		bool npcs = damage::hurt_npcs();
+		if (ImGui::Checkbox("Minecraft weapons hurt DS (humans knocked out, BTs hurt)", &npcs))
+			damage::set_hurt_npcs(npcs);
+		bool samhurt = damage::hurt_sam();
+		if (ImGui::Checkbox("Explosions/fire hurt Sam", &samhurt))
+			damage::set_hurt_sam(samhurt);
+		float enemyRadius = damage::tnt_enemy_radius();
+		ImGui::SetNextItemWidth(180);
+		if (ImGui::SliderFloat("TNT enemy radius (m)", &enemyRadius, 6.0f, 30.0f, "%.0f"))
+			damage::set_tnt_enemy_radius(enemyRadius);
+		ImGui::TextWrapped("Minimum radius for humans and BTs; larger Minecraft blasts retain their range. Sam's blast radius is unchanged.");
+
+		ImGui::SeparatorText("Mob encounters");
+		bool mobwar = mobs::enabled();
+		if (ImGui::Checkbox("Minecraft mobs fight DS humans", &mobwar))
+			mobs::set_enabled(mobwar);
+
+		if (ImGui::CollapsingHeader("Combat activity"))
+		{
+			const damage::Stats ds = damage::stats();
+			const mobs::Stats ms = mobs::stats();
+			ImGui::Text("Hits: arrows %d | TNT %d | sword %d | finishers %d", ds.arrow_hits, ds.tnt_hits, ds.melee_hits, ds.finishers);
+			ImGui::Text("Humans hit %d | died %d | Sam hits %d | burns %d", ds.knocked_out, ds.killed, ds.sam_hits, ds.burns);
+			ImGui::Text("Humans tracked %d | mob hits %d", ms.humans, ms.mob_hits);
+			ImGui::Text("Creeper hits %d | retaliations %d", ms.explosion_hits, ms.retaliations);
+			ImGui::Text("TNT BT targets %d | damage posts %d", ds.tnt_bt_targets, ds.tnt_bt_posts);
+			ImGui::Text("Last TNT engine blood damage %.1f (before boss defenses)", ds.tnt_bt_engine_damage);
+			if (ds.bt_health_sample)
+				ImGui::Text("Observed boss health %.1f -> %.1f", ds.bt_health_before, ds.bt_health_after);
+			ImGui::TextWrapped("%s", damage::status());
+		}
+		if (ImGui::CollapsingHeader("TNT bridge details"))
+		{
+			feature_warning(f_tnt);
+			tnt_bridge::overlay();
+		}
+	}
+
+	void on_diagnostics_overlay(effect_runtime *)
+	{
+		ImGui::SeparatorText("Engine resolution and feature faults");
+		ImGui::TextWrapped("%s", g_status);
+		bool faulted = false;
+		for (const Feature *f :
+			{&f_rays, &f_solid, &f_damage, &f_mobs, &f_scan, &f_probe, &f_survey, &f_tnt})
+			if (f->broken)
+			{
+				faulted = true;
+				ImGui::TextWrapped("'%s' hit a fault and was switched off (see dsmc.log GUARD)", f->name);
+			}
+		if (!faulted)
+			ImGui::TextDisabled("No guarded feature faults recorded.");
+
+		ImGui::SeparatorText("Render and camera tracing");
+		ui::diagnostics_overlay();
+		ImGui::BeginDisabled(!g_snap.ok);
+		if (ImGui::Button(watch::active() ? "watching..." : "Find FOV writer") && !watch::active())
+			watch::start(g_snap.cam_node_ptr + 0x74, 3000);
+		ImGui::EndDisabled();
+
+		ImGui::SeparatorText("Physics tools");
+		ImGui::TextWrapped("%s", g_physStatus);
+		ImGui::BeginDisabled(!g_snap.ok);
+		if (ImGui::Button("Physics probe (F10)"))
+			guarded(f_probe, [] { physics_probe(); });
+		if (ImGui::Button("Test box"))
+			guarded(f_probe, [] { solid::spawn_test(g_snap); });
+		ImGui::EndDisabled();
+		for (const char *line : g_probeText)
+			if (line[0])
+				ImGui::TextWrapped("%s", line);
+		if (ImGui::CollapsingHeader("Advanced collision layers"))
+		{
 			physics::Layers &ly = physics::layers();
 			int ground = int(ly.ground), solid_layer = int(ly.solid);
-			ImGui::SetNextItemWidth(90);
+			ImGui::SetNextItemWidth(100);
 			if (ImGui::InputInt("ground ray layer", &ground) && ground > 0 && ground < 127)
 				ly.ground = uint32_t(ground);
-			ImGui::SameLine();
-			ImGui::SetNextItemWidth(90);
+			ImGui::SetNextItemWidth(100);
 			if (ImGui::InputInt("solid test layer", &solid_layer) && solid_layer > 0 && solid_layer < 127)
 				ly.solid = uint32_t(solid_layer);
 			survey::Row rows[survey::kLayers];
@@ -454,57 +574,14 @@ namespace
 				for (const survey::Row &r : rows)
 				{
 					const unsigned rays = r.ok + r.above + r.below + r.miss;
-					ImGui::Text("%3u %-30s floor found %5.1f%%  above %u  below %u  none %u   chest solid %u/%u", r.layer, r.name,
+					ImGui::TextWrapped("%3u %s: floor %.1f%% | above %u | below %u | none %u | chest solid %u/%u", r.layer, r.name,
 						rays ? 100.0f * r.ok / rays : 0.0f, r.above, r.below, r.miss, r.chest_solid, r.chest_tests);
 				}
 				ImGui::TreePop();
 			}
 		}
-		bool phys = physground::enabled();
-		if (ImGui::Checkbox("Ground from DS collision", &phys))
-			physground::set_enabled(phys);
-		const physground::Stats ps = physground::stats();
-		ImGui::SameLine();
-		ImGui::Text("rays %llu  columns %d  sphere tests %llu  solid voxels %d  misses %d  refused %d  %.1f ms", ps.rays, ps.columns,
-			ps.tests, ps.voxels, ps.misses, ps.refused, ps.last_ms);
-		const solid::Stats ss = solid::stats();
-		bool solid_on = solid::enabled();
-		if (ImGui::Checkbox("Minecraft blocks solid for Sam", &solid_on))
-			solid::set_enabled(solid_on);
-		ImGui::SameLine();
-		ImGui::Text("%s  live %d  queued %d  spawned %d  removed %d  failed %d", ss.available ? "ready" : "-", ss.live, ss.queued,
-			ss.spawned, ss.removed, ss.failed);
-		ImGui::SameLine();
-		if (ImGui::Button("Test box"))
-			guarded(f_probe, [] { solid::spawn_test(g_snap); });
-		bool npcs = damage::hurt_npcs();
-		if (ImGui::Checkbox("Minecraft weapons hurt DS (humans knocked out, BTs hurt)", &npcs))
-			damage::set_hurt_npcs(npcs);
-		ImGui::SameLine();
-		bool samhurt = damage::hurt_sam();
-		if (ImGui::Checkbox("Explosions/fire hurt Sam", &samhurt))
-			damage::set_hurt_sam(samhurt);
-		const damage::Stats ds = damage::stats();
-		ImGui::Text("arrow hits %d  TNT hits %d  sword hits %d  finishers %d  humans hit %d  died %d  Sam hits %d  burns %d", ds.arrow_hits,
-			ds.tnt_hits, ds.melee_hits, ds.finishers, ds.knocked_out, ds.killed, ds.sam_hits, ds.burns);
-		ImGui::TextWrapped("%s", damage::status());
-		bool mobwar = mobs::enabled();
-		if (ImGui::Checkbox("Minecraft mobs fight DS humans", &mobwar))
-			mobs::set_enabled(mobwar);
-		const mobs::Stats ms = mobs::stats();
-		ImGui::SameLine();
-		ImGui::Text("humans tracked %d  mob hits %d  creeper hits %d  hit back %d", ms.humans, ms.mob_hits, ms.explosion_hits, ms.retaliations);
-		ImGui::TextUnformatted(g_physStatus);
-		ImGui::SameLine();
-		if (ImGui::Button("Physics probe (F10)"))
-			guarded(f_probe, [] { physics_probe(); });
-		for (const char *line : g_probeText)
-			if (line[0])
-				ImGui::TextUnformatted(line);
-		bool scan = ground::enabled();
-		if (ImGui::Checkbox("Depth scan (fallback: sees grass and Sam)", &scan))
-			ground::set_enabled(scan);
-		ImGui::Separator();
+
+		ImGui::SeparatorText("Live snapshot and pins");
 		const game::Snapshot &s = g_snap;
 		if (!s.ok)
 		{
@@ -516,7 +593,7 @@ namespace
 			s.far_plane);
 		ImGui::Text("fwd  %+.3f %+.3f %+.3f", c[1][0], c[1][1], c[1][2]);
 		ImGui::Text("sam  %.2f %.2f %.2f", s.sam.pos[0], s.sam.pos[1], s.sam.pos[2]);
-		ImGui::Text("pins %d   (F8 drop at Sam, F9 clear)", g_pinCount);
+		ImGui::Text("pins %d   (F4 drop at Sam, F9 clear)", g_pinCount);
 	}
 }
 
@@ -563,6 +640,9 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
 		reshade::register_event<reshade::addon_event::reshade_finish_effects>(on_finish_effects);
 		reshade::register_event<reshade::addon_event::destroy_effect_runtime>(on_destroy_runtime);
 		reshade::register_overlay("DSMC", on_overlay);
+		reshade::register_overlay("World", on_world_overlay);
+		reshade::register_overlay("Combat", on_combat_overlay);
+		reshade::register_overlay("Diagnostics", on_diagnostics_overlay);
 		break;
 	case DLL_PROCESS_DETACH:
 		if (reserved == nullptr) // FreeLibrary; on process exit the link thread is already gone, joining would hang

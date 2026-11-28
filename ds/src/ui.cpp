@@ -402,7 +402,12 @@ namespace ui
 			g_uiOver = over;
 		ImGui::SameLine();
 		ImGui::TextDisabled(g_uiSrv.handle ? "(UI target found)" : "(no UI target yet)");
-		ImGui::SameLine();
+	}
+
+	void diagnostics_overlay()
+	{
+		if (g_owner == nullptr)
+			return;
 		if (ImGui::Button(g_trace ? "tracing..." : "Trace one frame (log: UITRACE)") && g_trace == 0)
 			g_trace = 1;
 	}
