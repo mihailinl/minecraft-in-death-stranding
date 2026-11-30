@@ -2,6 +2,8 @@
 #include "host.h"
 #include "log.h"
 #include "physics.h"
+#include "tnt_bridge.h"
+#include "blast_targets_policy.h"
 #include <windows.h>
 #include <algorithm>
 #include <cmath>
@@ -9,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <initializer_list>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -26,6 +29,12 @@ namespace damage
 		constexpr uintptr_t kFindComponent = 0x2361990; // EntityComponent *(Entity *, const RTTI *)
 		constexpr uintptr_t kInRadius = 0x367df90;     // (EntArray *, const Entity *centre, float r, bool filter)
 		constexpr uintptr_t kFree = 0x19d5870;
+		// BTs are not necessarily registered with AIManagerGame. The live dolphin boss was in
+		// DSCatcherManager but absent from its AI radius list (2026-11-19).
+		constexpr uintptr_t kCatcherManager = 0x7bee060;
+		constexpr uintptr_t kGazerManager = 0x7bebec0;
+		constexpr uintptr_t kActorEntity = 0x2f3f980; // DsGameActorCommand::DSGetGameActorEntity(u32 id)
+		constexpr uintptr_t kBloodDamage = 0x298c2e0; // float(const MsgDamage *, int): engine's blood-damage calculation
 		// (Humanoid::IsKnockedDown is NOT used: it dereferences Humanoid+0x520 before any type check, and the entities with a
 		// MULE component include non-humanoids — that crashed the game. Who is down is tracked from our own hits instead.)
 		constexpr uintptr_t kDefaultDamageType = 0x7bc3b80;
@@ -63,6 +72,9 @@ namespace damage
 		using FnFindComponent = void *(*)(void *, const void *);
 		using FnInRadius = void *(*)(EntArray *, const void *, float, bool);
 		using FnFree = void (*)(void *);
+		using FnActorEntity = void *(*)(uint32_t);
+		using FnBloodDamage = float (*)(const void *, int);
+		using BlastContext = blast_targets_policy::Explosion;
 
 		uintptr_t g_base = 0;
 		template <class T>
@@ -73,6 +85,7 @@ namespace damage
 
 		bool g_checked = false, g_codeOk = false, g_broken = false;
 		bool g_hurtNpcs = true, g_hurtSam = true, g_humansOff = false;
+		float g_tntEnemyRadius = blast_targets_policy::kDefaultEnemyRadius;
 		char g_status[320] = "attack table not read yet";
 		Stats g_stats{};
 
@@ -120,6 +133,15 @@ namespace damage
 				{kFindComponent, 0x20, 0x9cbe8a46af3a8a5aull},
 				{kAttackInfo, 0x20, 0x208816c2438c70e1ull},
 				{0x2992e7c, 0x7b, 0x7affc24a4f0df632ull}, // the game's own MsgDamage sequence (the BT hit helper)
+				{0x2a91618, 0x9c, 0x0b8d826173b4d9d8ull}, // active Catcher entries: +88/+90, stride 110, Entity+20 ref
+				{0x29a775f, 0x56, 0xdb31edc10e9e2ebcull}, // Gazer handle array +78/+80, shared lock +98
+				{kActorEntity, 0x3b, 0x4663da99a35e938eull}, // handle -> actor -> live entity
+				{0x22fa980, 0xbb, 0x08a5e8b205818572ull}, // handle resolver used by that binding
+				{kBloodDamage, 0xe0, 0x3c95373ddd83387bull},
+				{0x298c8b8, 0x108, 0xe5e8217544cbabf3ull}, // blood-grenade falloff uses the instigator's position
+				{0x2909b30, 0x72, 0xef3b53eebadcf547ull}, // attack-event constructor clears centre/radius
+				{0x29f0f51, 0x3e, 0x4bf5b97f2e63af74ull}, // Catcher decoder consumes event centre/radius
+				{0x2a691e1, 0x29, 0xed4c920ad8236c35ull}, // Catcher health at component +13c
 			};
 			g_codeOk = true;
 			for (const Region &r : regions)
@@ -321,16 +343,22 @@ namespace damage
 		}
 
 		// ---- posting a hit, the game's way (0x142992e7c..ef2) ----
-		bool post_raw(void *victim, const Hit *hit, uint16_t attack, void *instigator, const float *impulse, float scale, float severity = -1.0f)
+		bool post_raw(void *victim, const Hit *hit, uint16_t attack, void *instigator, const float *impulse, float scale,
+			float severity = -1.0f, const BlastContext *blast = nullptr)
 		{
 			__try
 			{
-				void *ctx = fn<FnMakeAttack>(kMakeAttack)(instigator, attack);
+				// A Minecraft blast is environmental, not a grenade centred on Sam. Passing Sam here
+				// makes the native blood calculator reject a boss hit more than 4m away from HIM.
+				// Targets have already been bounded by the real Minecraft blast radius.
+				void *ctx = fn<FnMakeAttack>(kMakeAttack)(blast ? nullptr : instigator, attack);
 				if (ctx == nullptr)
 					return false;
 				// as the game does (0x142992e5e..e74): the attack info carries a per-hit key; DSMuleDamageComponent
 				// ignores a key it saw recently, so a 0 key lets only the first hit on a MULE land
 				char *info = static_cast<char *>(fn<FnAttackInfo>(kAttackInfo)(ctx));
+				if (blast && !blast_targets_policy::configure_explosion(info, *blast))
+					return false;
 				if (info != nullptr)
 				{
 					*reinterpret_cast<uint8_t *>(info + 0xE) = 0;
@@ -340,6 +368,16 @@ namespace damage
 				fn<FnMsgCtor>(kMsgDamageCtor)(msg, *reinterpret_cast<void **>(static_cast<char *>(ctx) + 0xE8),
 					reinterpret_cast<const void *>(g_base + kDefaultDamageType), 0.0f, impulse, scale, severity, -1);
 				fn<FnMsgFromHit>(kMsgFromHit)(msg, hit);
+				if (blast)
+				{
+					g_stats.tnt_bt_engine_damage = fn<FnBloodDamage>(kBloodDamage)(msg, 0);
+					if (!std::isfinite(g_stats.tnt_bt_engine_damage) || g_stats.tnt_bt_engine_damage <= 0.0f)
+					{
+						logf("BT TNT: engine blood damage %.3f; no damage message posted", g_stats.tnt_bt_engine_damage);
+						fn<FnRelease>(kLinkRelease)(msg + 0x28);
+						return false;
+					}
+				}
 				fn<FnPost>(kPostDamage)(victim, msg);
 				fn<FnRelease>(kLinkRelease)(msg + 0x28);
 				return true;
@@ -428,6 +466,96 @@ namespace damage
 			}
 		}
 
+		void append_bt(const WorldPosition &centre, float radius, void *entity, void **out, int &count, int max_out)
+		{
+			if (entity == nullptr || count >= max_out || classify_raw(entity) != Kind::BT
+				|| std::find(out, out + count, entity) != out + count)
+				return;
+			WorldPosition p{};
+			if (!feet_raw(entity, p))
+				return;
+			const double c[3] = {centre.x, centre.y, centre.z}, pos[3] = {p.x, p.y, p.z};
+			if (blast_targets_policy::within_radius(c, pos, radius))
+				blast_targets_policy::append_unique(entity, out, count, max_out);
+		}
+
+		bool append_catchers(const WorldPosition &centre, float radius, void **out, int &count, int max_out)
+		{
+			char *manager = *reinterpret_cast<char **>(g_base + kCatcherManager);
+			if (manager == nullptr)
+				return true;
+			// Same critical section used by GetActiveCatcherHealth; never block the render thread.
+			auto *lock = reinterpret_cast<CRITICAL_SECTION *>(manager + 0xe8);
+			if (!TryEnterCriticalSection(lock))
+				return false;
+			__try
+			{
+				const int n = *reinterpret_cast<const int *>(manager + 0x88);
+				const char *entries = *reinterpret_cast<const char **>(manager + 0x90);
+				if (n < 0 || n > 1024 || (n != 0 && entries == nullptr))
+				{
+					g_broken = true;
+					logf("damage: invalid Catcher registry; damage disabled");
+					return false;
+				}
+				for (int i = 0; i < n && count < max_out; ++i)
+				{
+					const char *entry = entries + i * 0x110;
+					const uintptr_t ref = *reinterpret_cast<const uintptr_t *>(entry);
+					if (ref >= 0x10020 && entry[0xf0] == 0)
+						append_bt(centre, radius, reinterpret_cast<void *>(ref - 0x20), out, count, max_out);
+				}
+			}
+			__finally
+			{
+				LeaveCriticalSection(lock);
+			}
+			return true;
+		}
+
+		bool append_gazers(const WorldPosition &centre, float radius, void **out, int &count, int max_out)
+		{
+			char *manager = *reinterpret_cast<char **>(g_base + kGazerManager);
+			if (manager == nullptr)
+				return true;
+			auto *lock = reinterpret_cast<SRWLOCK *>(manager + 0x98);
+			if (!TryAcquireSRWLockShared(lock))
+				return false;
+			__try
+			{
+				const int n = *reinterpret_cast<const int *>(manager + 0x78);
+				const uint32_t *handles = *reinterpret_cast<const uint32_t **>(manager + 0x80);
+				if (n < 0 || n > 4096 || (n != 0 && handles == nullptr))
+				{
+					g_broken = true;
+					logf("damage: invalid Gazer registry; damage disabled");
+					return false;
+				}
+				for (int i = 0; i < n && count < max_out; ++i)
+					append_bt(centre, radius, fn<FnActorEntity>(kActorEntity)(handles[i]), out, count, max_out);
+			}
+			__finally
+			{
+				ReleaseSRWLockShared(lock);
+			}
+			return true;
+		}
+
+		bool append_bts_raw(const WorldPosition &centre, float radius, void **out, int &count, int max_out)
+		{
+			__try
+			{
+				return append_catchers(centre, radius, out, count, max_out)
+					&& append_gazers(centre, radius, out, count, max_out);
+			}
+			__except (EXCEPTION_EXECUTE_HANDLER)
+			{
+				g_broken = true;
+				logf("damage: BT registry fault; damage disabled");
+				return false;
+			}
+		}
+
 		bool ready()
 		{
 			return !g_broken && check_code() && read_table();
@@ -467,8 +595,54 @@ namespace damage
 			float impulse[4];
 			void *sam;
 			int remaining;
+			bool explosion = false;
+			BlastContext blast{};
 		};
 		std::deque<Followup> g_followups;
+
+		bool catcher_health_raw(void *entity, void *expected_component, void *&component, float &health)
+		{
+			__try
+			{
+				component = fn<FnFindComponent>(kFindComponent)(entity, reinterpret_cast<const void *>(g_base + kRttiCatcher));
+				if (!component || (expected_component && component != expected_component))
+					return false;
+				health = *reinterpret_cast<const float *>(static_cast<const char *>(component) + 0x13c);
+				return std::isfinite(health) && health >= 0.0f;
+			}
+			__except (EXCEPTION_EXECUTE_HANDLER)
+			{
+				return false;
+			}
+		}
+
+		struct BtHealthWatch
+		{
+			void *entity, *component;
+			float before;
+			ULONGLONG tick;
+		};
+		std::deque<BtHealthWatch> g_btHealth;
+
+		void sample_bt_health()
+		{
+			const ULONGLONG now = GetTickCount64();
+			while (!g_btHealth.empty() && now - g_btHealth.front().tick >= 250)
+			{
+				const BtHealthWatch w = g_btHealth.front();
+				g_btHealth.pop_front();
+				void *component = nullptr;
+				float after = 0.0f;
+				// Never carry a health observation through a long pause/load or a component replacement.
+				if (now - w.tick <= 1500 && catcher_health_raw(w.entity, w.component, component, after))
+				{
+					g_stats.bt_health_before = w.before;
+					g_stats.bt_health_after = after;
+					g_stats.bt_health_sample = true;
+					logf("BT TNT health %p: %.3f -> %.3f (observed delta %.3f)", w.entity, w.before, after, w.before - after);
+				}
+			}
+		}
 
 		struct HitCount
 		{
@@ -499,8 +673,8 @@ namespace damage
 		}
 
 		/// `force_id`: this attack `force_posts` times instead of the arrow/sword/TNT two-hit rule (mob blows).
-		void hurt(void *victim, Kind kind, const WorldPosition &at, const float dir[3], Source src, void *sam, uint16_t force_id = 0,
-			int force_posts = 1)
+		bool hurt(void *victim, Kind kind, const WorldPosition &at, const float dir[3], Source src, void *sam, uint16_t force_id = 0,
+			int force_posts = 1, const BlastContext *blast = nullptr)
 		{
 			uint16_t id = 0;
 			int posts = 1, nth = 0;
@@ -533,7 +707,7 @@ namespace damage
 				posts = kBtPosts;
 			}
 			if (id == 0)
-				return;
+				return false;
 			Followup f{};
 			f.victim = victim;
 			f.kind = kind;
@@ -546,9 +720,18 @@ namespace damage
 			f.impulse[1] = dir[1];
 			f.impulse[2] = dir[2];
 			f.sam = sam;
+			f.explosion = kind == Kind::BT && src == Source::Tnt && blast;
+			if (f.explosion)
+				f.blast = *blast;
+			void *health_component = nullptr;
+			float health_before = 0.0f;
+			const bool watch_health = f.explosion && g_btHealth.size() < 8
+				&& catcher_health_raw(victim, nullptr, health_component, health_before);
 			alignas(16) float impulse[4] = {dir[0], dir[1], dir[2], 0.0f};
-			if (!post_raw(victim, &f.hit, id, sam, impulse, 1.0f))
-				return;
+			if (!post_raw(victim, &f.hit, id, sam, impulse, 1.0f, -1.0f, f.explosion ? &f.blast : nullptr))
+				return false;
+			if (watch_health)
+				g_btHealth.push_back({victim, health_component, health_before, GetTickCount64()});
 			if (posts > 1)
 			{
 				f.remaining = posts - 1;
@@ -561,6 +744,7 @@ namespace damage
 				g_watch.push_back({victim, 0});
 			}
 			logf("HIT %s %p #%d with attack %u x%d (%s)", kind == Kind::Human ? "human" : "BT", victim, nth, id, posts, source_name(src));
+			return true;
 		}
 
 		/// One queued follow-up post per victim per frame.
@@ -574,7 +758,7 @@ namespace damage
 					continue;
 				}
 				alignas(16) float impulse[4] = {it->impulse[0], it->impulse[1], it->impulse[2], 0.0f};
-				post_raw(it->victim, &it->hit, it->id, it->sam, impulse, 1.0f);
+				post_raw(it->victim, &it->hit, it->id, it->sam, impulse, 1.0f, -1.0f, it->explosion ? &it->blast : nullptr);
 				it = --it->remaining <= 0 ? g_followups.erase(it) : std::next(it);
 			}
 		}
@@ -608,6 +792,7 @@ namespace damage
 		{
 			double ds[3];
 			float radius;
+			unsigned bt_waits = 0;
 		};
 		std::deque<Blast> g_blasts;
 		std::unordered_map<int, std::pair<WorldPosition, int>> g_projectiles; // id -> last DS position, frames unseen
@@ -733,6 +918,8 @@ namespace damage
 
 		if (any)
 			post_followups();
+		if (any)
+			sample_bt_health();
 		for (auto it = g_hitCounts.begin(); it != g_hitCounts.end();)
 			it = GetTickCount64() - it->second.last > kHitMemoryMs ? g_hitCounts.erase(it) : std::next(it);
 		for (auto it = g_finished.begin(); it != g_finished.end();)
@@ -741,7 +928,7 @@ namespace damage
 		// sword swings: what is right in front of Sam
 		for (; g_meleeRequests > 0; --g_meleeRequests)
 		{
-			if (!any || !g_hurtNpcs || sam == nullptr)
+			if (!any || sam == nullptr)
 				continue;
 			const float *cf = s.cam.col[1];
 			const double fl = std::sqrt(double(cf[0]) * cf[0] + double(cf[1]) * cf[1]);
@@ -775,9 +962,14 @@ namespace damage
 					target_kind = kind;
 					at = {h.pos[0], h.pos[1], h.pos[2]};
 				}
+				else if (tnt_bridge::on_tnt_attack_hit(h.entity, false)) // melee into an armed TNT lights the burn
+				{
+					++g_stats.tnt_hits;
+					break;
+				}
 				break;
 			}
-			if (target == nullptr)
+			if (target == nullptr && g_hurtNpcs)
 			{
 				// nothing on the line: the nearest human/BT within reach and 60 degrees of where Sam faces
 				const WorldPosition c = {s.sam.pos[0] + fx * 1.5, s.sam.pos[1] + fy * 1.5, s.sam.pos[2] + 1.0};
@@ -815,7 +1007,7 @@ namespace damage
 		{
 			Shot sh = g_shots.front();
 			g_shots.pop_front();
-			if (!any || !g_hurtNpcs)
+			if (!any)
 				continue;
 			for (int attempt = 0; attempt < 2; ++attempt)
 			{
@@ -836,6 +1028,8 @@ namespace damage
 				const Kind kind = classify_raw(h.entity);
 				if (kind == Kind::Human || kind == Kind::BT)
 				{
+					if (!g_hurtNpcs)
+						continue; // human damage switched off: the arrow just goes on
 					float dir[3] = {float(sh.to[0] - sh.from[0]), float(sh.to[1] - sh.from[1]), float(sh.to[2] - sh.from[2])};
 					const float l = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]) + 1e-4f;
 					for (float &v : dir)
@@ -849,6 +1043,11 @@ namespace damage
 					host::send_raw(msg);
 					g_projectiles.erase(sh.id);
 				}
+				else if (tnt_bridge::on_tnt_attack_hit(h.entity, true)) // ranged into an armed TNT: fires at once
+				{
+					++g_stats.tnt_hits;
+					g_projectiles.erase(sh.id); // the block detonates now: no stick report, the shot ends here
+				}
 				break;
 			}
 		}
@@ -856,15 +1055,29 @@ namespace damage
 		// TNT
 		while (!g_blasts.empty())
 		{
-			const Blast b = g_blasts.front();
+			Blast b = g_blasts.front();
 			g_blasts.pop_front();
 			if (!any)
 				continue;
 			const WorldPosition c = {b.ds[0], b.ds[1], b.ds[2]};
 			if (g_hurtNpcs)
 			{
-				void *found[64];
-				const int n = in_radius_raw(&c, std::max(4.0f, b.radius * 1.5f), found, 64);
+				void *found[256];
+				const float radius = blast_targets_policy::enemy_radius(g_tntEnemyRadius, b.radius);
+				const BlastContext blast = {{c.x, c.y, c.z}, radius};
+				int n = in_radius_raw(&c, radius, found, 64);
+				if (!append_bts_raw(c, radius, found, n, 256))
+				{
+					if (g_broken)
+						break;
+					// Snapshot locks busy: retry BEFORE any damage/cargo effects, so nothing is posted twice.
+					if (++b.bt_waits <= 30)
+					{
+						g_blasts.push_front(b);
+						break;
+					}
+					logf("damage: BT registry busy for 30 frames; explosion using available targets only");
+				}
 				for (int i = 0; i < n; ++i)
 				{
 					if (found[i] == sam)
@@ -872,13 +1085,21 @@ namespace damage
 					const Kind kind = classify_raw(found[i]);
 					if (kind != Kind::Human && kind != Kind::BT)
 						continue;
-					const auto *p = reinterpret_cast<const WorldPosition *>(static_cast<char *>(found[i]) + 0xC8);
-					float dir[3] = {float(p->x - c.x), float(p->y - c.y), float(p->z - c.z)};
+					WorldPosition p{};
+					if (!feet_raw(found[i], p))
+						continue;
+					float dir[3] = {float(p.x - c.x), float(p.y - c.y), float(p.z - c.z)};
 					const float l = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]) + 1e-4f;
 					for (float &v : dir)
 						v /= l;
-					hurt(found[i], kind, {p->x, p->y, p->z + 1.0}, dir, Source::Tnt, sam);
-					++g_stats.tnt_hits;
+					if (kind == Kind::BT)
+						++g_stats.tnt_bt_targets;
+					if (hurt(found[i], kind, {p.x, p.y, p.z + 1.0}, dir, Source::Tnt, sam, 0, 1, &blast))
+					{
+						++g_stats.tnt_hits;
+						if (kind == Kind::BT)
+							++g_stats.tnt_bt_posts;
+					}
 				}
 			}
 			if (g_hurtSam && sam != nullptr)
@@ -900,6 +1121,10 @@ namespace damage
 					}
 				}
 			}
+			// Minecraft's blast also explodes DS cargo: contents damage with linear falloff, through the
+			// cargo bridge module (the same verified table reader). The TNT bridge picks those drops up
+			// afterwards; the throttle bounds the chain this creates.
+			tnt_bridge::on_minecraft_blast(b.ds, b.radius);
 		}
 
 		// Minecraft's fire rules, roughly: stepping in fire sets Sam burning until 4 s after he leaves it, lava 8 s; while
@@ -988,6 +1213,19 @@ namespace damage
 	bool hurt_sam()
 	{
 		return g_hurtSam;
+	}
+
+	float tnt_enemy_radius()
+	{
+		return g_tntEnemyRadius;
+	}
+
+	void set_tnt_enemy_radius(float metres)
+	{
+		if (!std::isfinite(metres))
+			return;
+		g_tntEnemyRadius = std::clamp(metres, blast_targets_policy::kMinEnemyRadius, blast_targets_policy::kMaxEnemyRadius);
+		logf("TNT minimum enemy radius: %.1f m (Sam's blast ranges unchanged)", g_tntEnemyRadius);
 	}
 
 	bool engine_ready()

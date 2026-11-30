@@ -24,6 +24,7 @@ import org.java_websocket.server.WebSocketServer;
  * <li>{"t":"clear"}: remove the barriers placed so far</li>
  * <li>{"t":"cmd","c":"time set noon"}: a server command</li>
  * <li>{"t":"key","k":"use|attack|pick|inventory|drop|swap|escape","down":bool}</li>
+ * <li>{"t":"outline","hidden":bool}: the vanilla block outline (visible only in build mode)</li>
  * <li>{"t":"slot","n":0-8}, {"t":"scroll","d":+-1}, {"t":"hud","hidden":bool}, {"t":"view","w":px,"h":px}</li>
  * </ul>
  * Minecraft to host: {"t":"hello",...} on connect, {"t":"explosion","pos":[x,y,z],"r":radius}.
@@ -72,6 +73,7 @@ public final class HostLink extends WebSocketServer {
 				case "clear" -> WorldBridge.clearSolid();
 				case "save" -> WorldBridge.save();
 				case "samfire" -> dev.rehan.passthrough.SamFire.set(m.get("on").getAsBoolean());
+				case "outline" -> HostState.outlineHidden = m.get("hidden").getAsBoolean();
 				case "cmd" -> WorldBridge.command(m.get("c").getAsString());
 				case "gta", "gtastate", "gtainfo", "director" -> this.relay(conn, message);
 				case "blocksync" -> WorldBridge.sync(m.has("r") ? m.get("r").getAsInt() : 48);

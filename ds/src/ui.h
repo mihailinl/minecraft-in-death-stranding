@@ -14,4 +14,6 @@ namespace ui
 	void uninstall();
 	/// The overlay's section (only the add-on that does the work shows it).
 	void overlay();
+	/// Render tracing controls, separate from normal compositor settings.
+	void diagnostics_overlay();
 }

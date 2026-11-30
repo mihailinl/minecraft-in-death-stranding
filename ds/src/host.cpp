@@ -3,6 +3,7 @@
 #include "ground.h"
 #include "physground.h"
 #include "solid.h"
+#include "tnt_bridge.h"
 #include "damage.h"
 #include "mobs.h"
 #include "log.h"
@@ -154,7 +155,8 @@ namespace host
 			g_haveOffset = false;
 			g_viewSent = 0;
 			g_ws.send(g_buildMode && g_firstPersonBuild ? "{\"t\":\"hand\",\"hidden\":false}" : "{\"t\":\"hand\",\"hidden\":true}");
-			g_ws.send(g_buildMode && !g_firstPersonBuild ? "{\"t\":\"crosshair\",\"hidden\":true}" : "{\"t\":\"crosshair\",\"hidden\":false}");
+			g_ws.send("{\"t\":\"crosshair\",\"hidden\":true}");
+			g_ws.send(g_buildMode ? "{\"t\":\"outline\",\"hidden\":false}" : "{\"t\":\"outline\",\"hidden\":true}");
 			// DS's camera sits a few metres behind Sam: give Minecraft's hand the reach to build in front of him
 			g_ws.send("{\"t\":\"cmd\",\"c\":\"attribute @p minecraft:block_interaction_range base set 64\"}");
 			g_ws.send("{\"t\":\"cmd\",\"c\":\"attribute @p minecraft:entity_interaction_range base set 12\"}");
@@ -243,6 +245,54 @@ namespace host
 					mobs::on_mobs(m);
 					continue;
 				}
+				if (m.find("\"t\":\"blockcargo\"") != std::string::npos)
+				{
+					int x, y, z;
+					char identifier[160]{};
+					const size_t at = m.find("\"pos\":[");
+					const size_t id = m.find("\"block\":\"");
+					if (at != std::string::npos && id != std::string::npos
+						&& std::sscanf(m.c_str() + at + 7, "%d,%d,%d", &x, &y, &z) == 3
+						&& std::sscanf(m.c_str() + id + 9, "%159[^\"]", identifier) == 1)
+						tnt_bridge::on_player_block(x, y, z, identifier);
+					continue;
+				}
+				if (m.find("\"t\":\"blockcargoremoved\"") != std::string::npos)
+				{
+					int x, y, z;
+					const size_t at = m.find("\"pos\":[");
+					if (at != std::string::npos && std::sscanf(m.c_str() + at + 7, "%d,%d,%d", &x, &y, &z) == 3)
+						tnt_bridge::on_block_removed(x, y, z);
+					continue;
+				}
+				if (m.find("\"t\":\"tntplaced\"") != std::string::npos)
+				{
+					// the player placed a TNT block through the build passthrough: bridge it (own fuse, then light)
+					double pos[3];
+					const size_t at = m.find("\"pos\":[");
+					if (std::sscanf(m.c_str() + at + 7, "%lf,%lf,%lf", &pos[0], &pos[1], &pos[2]) == 3)
+						tnt_bridge::on_player_tnt(int(pos[0]), int(pos[1]), int(pos[2]));
+					continue;
+				}
+				if (m.find("\"t\":\"tntignite\"") != std::string::npos)
+				{
+					// the player attacked a TNT block: light it now
+					double pos[3];
+					const size_t at = m.find("\"pos\":[");
+					if (std::sscanf(m.c_str() + at + 7, "%lf,%lf,%lf", &pos[0], &pos[1], &pos[2]) == 3)
+						tnt_bridge::on_player_shot_tnt(int(pos[0]), int(pos[1]), int(pos[2]));
+					continue;
+				}
+				if (m.find("\"t\":\"tntremoved\"") != std::string::npos)
+				{
+					// the TNT block left without this bridge (primed with flint and steel, broken, blown up):
+					// its helper cargo is the same TNT, so it must not stay behind as a second parcel
+					double pos[3];
+					const size_t at = m.find("\"pos\":[");
+					if (std::sscanf(m.c_str() + at + 7, "%lf,%lf,%lf", &pos[0], &pos[1], &pos[2]) == 3)
+						tnt_bridge::on_block_removed(int(pos[0]), int(pos[1]), int(pos[2]));
+					continue;
+				}
 				if (m.find("\"t\":\"explosion\"") != std::string::npos)
 				{
 					double pos[3];
@@ -307,7 +357,8 @@ namespace host
 		// third-person building keeps DS's camera and aims from Sam's head along the view (no crosshair: the frame shows)
 		const bool fp = game::set_first_person(on && fp_build, 0.25f);
 		g_ws.send(on && fp_build ? "{\"t\":\"hand\",\"hidden\":false}" : "{\"t\":\"hand\",\"hidden\":true}");
-		g_ws.send(on && !fp_build ? "{\"t\":\"crosshair\",\"hidden\":true}" : "{\"t\":\"crosshair\",\"hidden\":false}");
+		g_ws.send("{\"t\":\"crosshair\",\"hidden\":true}"); // Minecraft's crosshair stays out of the composite
+		g_ws.send(on ? "{\"t\":\"outline\",\"hidden\":false}" : "{\"t\":\"outline\",\"hidden\":true}");
 		logf("build mode %s (%s person%s)", on ? "on" : "off", fp_build ? "first" : "third", fp ? "" : ", camera export unavailable");
 	}
 

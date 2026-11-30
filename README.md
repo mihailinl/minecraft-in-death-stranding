@@ -8,8 +8,7 @@ It is a *passthrough* mod, after the Minecraft × GTA V example in
 [universal-modder](https://github.com/rehan-remade/universal-modder): both games run at the same time and each gets
 a mod that lets them talk.
 
-> Developed and played on **Linux (Proton)**. The Windows path below uses the same code but hasn't been tested on
-> Windows yet; reports welcome.
+> Developed and played on both **Linux (Proton)** and **Windows 11**.
 
 ## What it does
 
