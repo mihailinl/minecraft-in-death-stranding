@@ -16,6 +16,9 @@ public:
 	static constexpr int kHandshakeMs = 3000, kFrameMs = 5000, kSendMs = 1000;
 
 	void start(const char *host, int port);
+	/// A WebSocket at `path` ("/link"), offering `protocol` (a subprotocol: "astra-link.1"; nullptr or "" offers none).
+	/// The handshake sends Host as host:port and no Origin.
+	void start(const char *host, int port, const char *path, const char *protocol);
 	void stop();
 	bool connected() const { return m_connected; }
 	/// Bumped on every successful (re)connect, so the caller can resend its state.
@@ -36,6 +39,7 @@ private:
 	bool recvAll(uintptr_t s, void *buffer, size_t size);
 
 	std::string m_host;
+	std::string m_path = "/", m_protocol;
 	int m_port = 0;
 	uintptr_t m_socket = ~uintptr_t(0);
 	std::atomic<bool> m_connected{false};

@@ -8,8 +8,15 @@
 
 void WsClient::start(const char *host, int port)
 {
+	start(host, port, "/", nullptr);
+}
+
+void WsClient::start(const char *host, int port, const char *path, const char *protocol)
+{
 	m_host = host;
 	m_port = port;
+	m_path = path != nullptr && *path == '/' ? path : "/";
+	m_protocol = protocol != nullptr ? protocol : "";
 	m_stop = false; // a client stopped before (its device went) starts again
 	WSADATA wsa;
 	WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -75,8 +82,9 @@ bool WsClient::open()
 	setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&noDelay), sizeof(noDelay));
 
 	const std::string request =
-		"GET / HTTP/1.1\r\nHost: " + m_host + ":" + std::to_string(m_port) +
-		"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+		"GET " + m_path + " HTTP/1.1\r\nHost: " + m_host + ":" + std::to_string(m_port) +
+		"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n" +
+		(m_protocol.empty() ? std::string() : "Sec-WebSocket-Protocol: " + m_protocol + "\r\n") + "\r\n";
 	if (::send(s, request.data(), static_cast<int>(request.size()), 0) != static_cast<int>(request.size()))
 	{
 		drop(s);
@@ -263,8 +271,10 @@ void WsClient::run()
 		unsigned char mask[4] = {};
 		const bool masked = (head[1] & 0x80) != 0;
 		if (masked && !recvAll(s, mask, 4)) { drop(s); continue; }
+		// no text message of hers is near that: a broken stream - checked BEFORE the buffer is made (a size near 2^64
+		// would throw from the allocation on this thread, which ends the game)
+		if (size > (64u << 20)) { drop(s); continue; }
 		std::string payload(static_cast<size_t>(size), '\0');
-		if (size > (64u << 20)) { drop(s); continue; } // no text message of hers is near that: a broken stream
 		if (size > 0 && !recvAll(s, payload.data(), payload.size())) { drop(s); continue; }
 		if (masked)
 			for (size_t i = 0; i < payload.size(); ++i)
