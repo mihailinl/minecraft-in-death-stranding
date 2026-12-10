@@ -6,17 +6,49 @@
 
 #pragma comment(lib, "ws2_32.lib")
 
+namespace
+{
+	/// The value of the header `name` (given in lower case; header names are compared without case) in an HTTP
+	/// response, without the spaces around it; "" when the response has no such header.
+	std::string headerValue(const std::string &response, const char *name)
+	{
+		size_t start = response.find("\r\n");
+		while (start != std::string::npos)
+		{
+			start += 2;
+			const size_t end = response.find("\r\n", start);
+			const std::string line = response.substr(start, end == std::string::npos ? std::string::npos : end - start);
+			const size_t colon = line.find(':');
+			if (colon != std::string::npos)
+			{
+				std::string key = line.substr(0, colon);
+				for (char &c : key)
+					c = (c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c;
+				if (key == name)
+				{
+					const size_t from = line.find_first_not_of(" \t", colon + 1);
+					const size_t to = line.find_last_not_of(" \t");
+					return from == std::string::npos ? std::string() : line.substr(from, to - from + 1);
+				}
+			}
+			start = end;
+		}
+		return std::string();
+	}
+}
+
 void WsClient::start(const char *host, int port)
 {
 	start(host, port, "/", nullptr);
 }
 
-void WsClient::start(const char *host, int port, const char *path, const char *protocol)
+void WsClient::start(const char *host, int port, const char *path, const char *protocol, size_t maxMessage)
 {
 	m_host = host;
 	m_port = port;
 	m_path = path != nullptr && *path == '/' ? path : "/";
 	m_protocol = protocol != nullptr ? protocol : "";
+	m_maxMessage = maxMessage;
 	m_stop = false; // a client stopped before (its device went) starts again
 	WSADATA wsa;
 	WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -104,7 +136,11 @@ bool WsClient::open()
 		}
 		response += c;
 	}
-	if (response.compare(0, 12, "HTTP/1.1 101") != 0)
+	// a subprotocol offered and not answered back exactly is not the server asked for (RFC 6455 4.1: the client
+	// fails the connection) - another program's server on the port, say. It keeps out a server that speaks something
+	// else, not one that means harm: that one can answer the name back
+	if (response.compare(0, 12, "HTTP/1.1 101") != 0 ||
+		(!m_protocol.empty() && headerValue(response, "sec-websocket-protocol") != m_protocol))
 	{
 		drop(s);
 		return false;
@@ -223,6 +259,7 @@ void WsClient::run()
 		{
 			if (open())
 			{
+				partial.clear(); // a message the last connection broke off in is not this one's
 				m_connected = true;
 				++m_generation;
 			}
@@ -271,9 +308,16 @@ void WsClient::run()
 		unsigned char mask[4] = {};
 		const bool masked = (head[1] & 0x80) != 0;
 		if (masked && !recvAll(s, mask, 4)) { drop(s); continue; }
-		// no text message of hers is near that: a broken stream - checked BEFORE the buffer is made (a size near 2^64
-		// would throw from the allocation on this thread, which ends the game)
-		if (size > (64u << 20)) { drop(s); continue; }
+		// over the cap start() was given - one frame, or a message its continuation frames would make: a broken or
+		// hostile stream. Checked BEFORE the buffer is made (a size near 2^64 would throw from the allocation on this
+		// thread, which ends the game), and for the whole message, so frames cannot grow it without a bound either
+		const bool data = opcode == 0x0 || opcode == 0x1;
+		if (size > m_maxMessage || (data && partial.size() + size > m_maxMessage))
+		{
+			partial.clear();
+			drop(s);
+			continue;
+		}
 		std::string payload(static_cast<size_t>(size), '\0');
 		if (size > 0 && !recvAll(s, payload.data(), payload.size())) { drop(s); continue; }
 		if (masked)
